@@ -1,0 +1,201 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   OpCode theme — "amber CRT on deep ink"
+   Dark-only by design: this is a code surface, not a marketing page.
+
+   Palette source of truth. Values are hex (not oklch) because Monaco's theme
+   API only accepts hex, and the editor MUST match its chrome exactly.
+   Mirrored in src/lib/monaco-theme.ts — change both together.
+   ──────────────────────────────────────────────────────────────────────────── */
+:root {
+  /* Ink ramp — cool, blue-teal charcoal. Never neutral gray. */
+  --ink-950: #0a0f14; /* app background */
+  --ink-925: #0d1319; /* editor surface */
+  --ink-900: #121a21; /* panel / card */
+  --ink-850: #18222b; /* elevated: gutter, toolbar wells */
+  --ink-800: #1f2b35; /* border */
+  --ink-750: #28363f; /* border-strong, hover */
+  --ink-600: #4a5d6a; /* dim text, comments */
+  --ink-400: #7d94a3; /* muted foreground */
+  --ink-100: #dbe6ed; /* foreground */
+  --ink-050: #f2f7fa; /* high-contrast foreground */
+
+  /* Amber — the single brand accent. Warm phosphor, reads as "live". */
+  --amber-300: #ffd479;
+  --amber-400: #f5b955;
+  --amber-500: #e09b2d;
+  --amber-ink: #2a1c05; /* text on amber fills */
+
+  /* Support hues, each with exactly one job */
+  --cyan-300: #8ce3f2;
+  --cyan-400: #5ad1e6; /* info, types, language chip */
+  --green-400: #6fd39b; /* success, strings, "ran clean" */
+  --coral-400: #ff7a6b; /* error output */
+  --coral-500: #e85d4d; /* destructive action */
+  --violet-300: #c9a0ff; /* numbers, "forked" state */
+
+  /* ── Semantic tokens (shadcn contract) ── */
+  --background: var(--ink-950);
+  --foreground: var(--ink-100);
+  --card: var(--ink-900);
+  --card-foreground: var(--ink-100);
+  --popover: var(--ink-850);
+  --popover-foreground: var(--ink-050);
+  --primary: var(--amber-400);
+  --primary-foreground: var(--amber-ink);
+  --secondary: var(--ink-850);
+  --secondary-foreground: var(--ink-100);
+  --muted: var(--ink-850);
+  --muted-foreground: var(--ink-400);
+  --accent: var(--ink-750);
+  --accent-foreground: var(--ink-050);
+  --destructive: var(--coral-500);
+  --destructive-foreground: #2a0a06;
+  --border: var(--ink-800);
+  --input: var(--ink-750);
+  --ring: var(--amber-500);
+
+  /* Editor-specific surfaces */
+  --editor-bg: var(--ink-925);
+  --editor-gutter: var(--ink-850);
+
+  /* ── One radius. Tight, because terminals are tight. ── */
+  --radius: 0.3rem;
+
+  /* ── One elevation shadow + one focus ring, used everywhere. ── */
+  --shadow-panel:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.03), 0 1px 2px 0 rgb(0 0 0 / 0.4),
+    0 8px 24px -12px rgb(0 0 0 / 0.7);
+  --shadow-float:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.04), 0 12px 32px -8px rgb(0 0 0 / 0.8);
+  --ring-focus: 0 0 0 1px var(--ink-950), 0 0 0 3px rgb(224 155 45 / 0.45);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  /* Raw ramp exposed as utilities so components can reach exact steps */
+  --color-ink-950: var(--ink-950);
+  --color-ink-925: var(--ink-925);
+  --color-ink-900: var(--ink-900);
+  --color-ink-850: var(--ink-850);
+  --color-ink-800: var(--ink-800);
+  --color-ink-750: var(--ink-750);
+  --color-ink-600: var(--ink-600);
+  --color-ink-400: var(--ink-400);
+  --color-ink-100: var(--ink-100);
+  --color-ink-050: var(--ink-050);
+  --color-amber-300: var(--amber-300);
+  --color-amber-400: var(--amber-400);
+  --color-amber-500: var(--amber-500);
+  --color-cyan-300: var(--cyan-300);
+  --color-cyan-400: var(--cyan-400);
+  --color-green-400: var(--green-400);
+  --color-coral-400: var(--coral-400);
+  --color-coral-500: var(--coral-500);
+  --color-violet-300: var(--violet-300);
+  --color-editor-bg: var(--editor-bg);
+  --color-editor-gutter: var(--editor-gutter);
+
+  /* Font pair: geometric sans for chrome, JetBrains Mono for anything that
+     represents code, an identifier, or machine state. */
+  --font-sans: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Code', monospace;
+
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 2px);
+  --radius-xl: calc(var(--radius) + 6px);
+
+  --shadow-panel: var(--shadow-panel);
+  --shadow-float: var(--shadow-float);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    /* Faint scanline wash + corner glow: terminal atmosphere without kitsch. */
+    background-image:
+      radial-gradient(
+        ellipse 80% 50% at 50% -10%,
+        rgb(245 185 85 / 0.05),
+        transparent
+      ),
+      repeating-linear-gradient(
+        to bottom,
+        rgb(255 255 255 / 0.012) 0px,
+        rgb(255 255 255 / 0.012) 1px,
+        transparent 1px,
+        transparent 3px
+      );
+    background-attachment: fixed;
+  }
+
+  ::selection {
+    background: rgb(245 185 85 / 0.28);
+    color: var(--ink-050);
+  }
+
+  /* Scrollbars keyed to the ink ramp — default ones break the illusion */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ink-750) transparent;
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--ink-750);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--ink-600);
+    background-clip: content-box;
+  }
+
+  :focus-visible {
+    outline: none;
+    box-shadow: var(--ring-focus);
+  }
+}
+
+@utility tnum {
+  font-variant-numeric: tabular-nums;
+}
