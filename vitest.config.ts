@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { defineConfig } from 'vitest/config'
 
 /**
@@ -8,6 +9,18 @@ import { defineConfig } from 'vitest/config'
  * where they mean nothing.
  */
 export default defineConfig({
+  /**
+   * The `@` alias has to be repeated here for the same reason: this config
+   * deliberately does not extend vite.config.ts, so it does not inherit the
+   * alias either. Unit tests that import application modules by their real
+   * specifiers would otherwise fail to resolve — and the point of testing the
+   * reducer is to test the module the app actually loads, not a copy.
+   */
+  resolve: {
+    alias: {
+      '@': path.resolve(import.meta.dirname, './src'),
+    },
+  },
   test: {
     include: ['test/**/*.test.ts'],
     /**

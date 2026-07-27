@@ -1,7 +1,13 @@
 import { MemorySessionStore } from './memoryStore.js'
 import type { SessionStore } from './store.js'
 
-export type { Session, SessionStore } from './store.js'
+export type {
+  Participant,
+  Role,
+  Session,
+  SessionStore,
+  TokenRef,
+} from './store.js'
 export { MemorySessionStore } from './memoryStore.js'
 
 /**

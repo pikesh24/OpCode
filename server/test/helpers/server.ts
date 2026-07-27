@@ -37,16 +37,32 @@ export interface ExecuteResult {
   body: ExecuteResponse & { error?: string; message?: string }
 }
 
-/** Posts to the real route, so validation, rate limiting and the error handler all run. */
+/** Who is running the code. Execution requires an identity as of phase 3a. */
+export interface Runner {
+  sessionId: string
+  token: string
+}
+
+/**
+ * Posts to the real route, so authentication, validation, all three rate
+ * limiters and the error handler run.
+ *
+ * The body carries CODE ONLY. Language moved onto the session in phase 3a and
+ * is rejected here rather than ignored, so a test that still sent it would get
+ * a 400 — which is the point: the client does not choose a runtime.
+ */
 export async function execute(
   base: string,
+  runner: Runner,
   code: string,
-  language: string,
 ): Promise<ExecuteResult> {
-  const response = await fetch(`${base}/api/execute`, {
+  const response = await fetch(`${base}/api/sessions/${runner.sessionId}/execute`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code, language }),
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${runner.token}`,
+    },
+    body: JSON.stringify({ code }),
   })
   return {
     status: response.status,

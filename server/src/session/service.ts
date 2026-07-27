@@ -1,0 +1,585 @@
+import { config } from '../config.js'
+import type { LanguageId } from '../execution/languages.js'
+import { generateJoinCode } from './codes.js'
+import { sessionStore } from './index.js'
+import {
+  applyDocAction,
+  forkDoc,
+  type DocAction,
+  type DocRejection,
+  type NotebookDoc,
+} from './notebook.js'
+import type { ActionInput } from './schema.js'
+import type { Participant, Session } from './store.js'
+import { hashToken, issueToken, newId } from './tokens.js'
+
+/**
+ * Every authorization decision in the application lives in this file.
+ *
+ * That is the point of it. Phase 3b adds a socket handler per action, and if
+ * "may this participant do this" were decided in the route layer, each of those
+ * handlers would have to re-derive it and one of them eventually would not.
+ * Instead the transport — HTTP now, Socket.IO next — is responsible for
+ * exactly two things: getting a bearer token out of the request, and turning
+ * a returned failure into a status code. Everything between is here.
+ */
+
+/**
+ * Seats per session.
+ *
+ * A classroom bound first, but also the cap on how many tokens one session can
+ * be made to mint — which is what stops the per-participant rate limit from
+ * being trivially multiplied by joining repeatedly. See `middleware/rateLimit`.
+ */
+export const MAX_PARTICIPANTS = 60
+
+/** How stale `updatedAt` may get before an authenticated read refreshes it. */
+const ACTIVITY_WRITE_THROTTLE_MS = 60_000
+
+function expiryFor(createdAt: number, updatedAt: number): number {
+  return Math.min(
+    updatedAt + config.SESSION_IDLE_TTL_MS,
+    createdAt + config.SESSION_MAX_LIFETIME_MS,
+  )
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Serialised read-modify-write
+ * ────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * Per-session write serialisation.
+ *
+ * `SessionStore` hands out copies, so mutating a session is read, modify,
+ * write-the-whole-thing. That sequence has a lost-update race, and the lost
+ * update here is not benign: a student's request holds a copy of the ENTIRE
+ * session, including the teacher's canonical notebook. If a student's write
+ * lands after the teacher's, the student's stale copy of `notebook` is written
+ * back and the teacher's edit is silently rolled back — a student overwriting
+ * the canonical document, which is the exact thing this phase exists to
+ * prevent, arrived at without any authorization check being wrong.
+ *
+ * On the current in-memory store the window happens to be closed: there is no
+ * `await` between the read and the write, so a handler runs to completion in
+ * one microtask turn. That is an accident of the implementation, not a
+ * property of the design — it would be reopened by adding a single `await` to
+ * this function (an audit log, a metric) and it does not exist at all once the
+ * store is Redis and every call is a real round-trip.
+ *
+ * So the ordering is made explicit rather than inherited from the runtime.
+ * Every mutation of a given session queues behind the previous one. On Redis
+ * this becomes a `WATCH`/`MULTI` compare-and-set or a Lua script; the shape of
+ * the call site does not change.
+ */
+const writeChains = new Map<string, Promise<unknown>>()
+
+function serialise<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+  const previous = writeChains.get(sessionId) ?? Promise.resolve()
+
+  // `then(work, work)` rather than `then(work)`: a rejected predecessor must
+  // not cancel its successor. One failed request does not get to wedge every
+  // later write to the same session.
+  const result = previous.then(work, work)
+
+  // The chain tracks completion, never failure — an unhandled rejection stored
+  // here would surface as an unhandled promise rejection on the next join.
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  )
+  writeChains.set(sessionId, tail)
+
+  void tail.then(() => {
+    // Only the last writer clears the entry, so a queue still forming is not
+    // dropped underneath the requests waiting in it.
+    if (writeChains.get(sessionId) === tail) writeChains.delete(sessionId)
+  })
+
+  return result
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Expiry
+ * ────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * The session, or null if it does not exist OR has expired.
+ *
+ * Expiry is checked HERE, on every read, and not left to the sweeper. A
+ * sweeper runs on an interval, so between the moment a session expires and the
+ * moment it is reaped there is a window — a whole minute, by default — in which
+ * a stale session is still sitting in the store. Anything that trusted the
+ * sweeper alone would serve that session, which turns the idle timeout from a
+ * guarantee into a suggestion. The sweeper exists to reclaim MEMORY; this
+ * function is what makes expiry true.
+ */
+async function getLiveSession(id: string): Promise<Session | null> {
+  const session = await sessionStore.get(id)
+  if (!session) return null
+
+  if (Date.now() >= session.expiresAt) {
+    await reap(session)
+    return null
+  }
+
+  return session
+}
+
+/** Removes a session and everything indexed against it. */
+async function reap(session: Session): Promise<void> {
+  await sessionStore.delete(session.id)
+  await sessionStore.releaseJoinCode(session.joinCode)
+  await sessionStore.dropTokensForSession(session.id)
+}
+
+/**
+ * Reclaims memory from expired sessions. Returns how many it removed.
+ *
+ * Uses `list()`, which the store contract flags as a keyspace scan on Redis —
+ * allowed here precisely because this is a background job and not a path a
+ * student hits. A Redis implementation would delete this function outright in
+ * favour of native key TTLs, which is the better answer and is unavailable to a
+ * Map.
+ */
+export async function sweepExpiredSessions(now = Date.now()): Promise<number> {
+  const sessions = await sessionStore.list()
+  let removed = 0
+
+  for (const session of sessions) {
+    if (now >= session.expiresAt) {
+      await reap(session)
+      removed += 1
+    }
+  }
+
+  return removed
+}
+
+export function startSessionSweeper(): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    void sweepExpiredSessions().catch((err: unknown) => {
+      console.error('[sessions] sweep failed:', err)
+    })
+  }, config.SESSION_SWEEP_INTERVAL_MS)
+
+  // Must not hold the process open — a server whose only remaining work is its
+  // own cleanup timer should be allowed to exit.
+  timer.unref()
+  return timer
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Creation and joining
+ * ────────────────────────────────────────────────────────────────────────── */
+
+export interface Credential {
+  /** Returned to the client exactly once. Never stored, never logged. */
+  token: string
+  participant: Participant
+}
+
+export interface CreatedSession extends Credential {
+  session: Session
+}
+
+function newParticipant(role: Participant['role'], displayName: string, now: number) {
+  const { token, tokenHash } = issueToken()
+  const participant: Participant = {
+    id: newId(),
+    // Set from the argument this function is CALLED with, which is a literal at
+    // both call sites below — never from anything that came off the wire.
+    role,
+    displayName,
+    tokenHash,
+    joinedAt: now,
+    lastSeenAt: now,
+  }
+  return { token, participant }
+}
+
+/**
+ * Creates a session and makes the caller its owner.
+ *
+ * This is the only place `ownerId` is ever written. There is no route, action
+ * or payload that can change it afterwards, so "who owns this session" is
+ * decided once, by the server, at the only moment when there is no prior
+ * authority to check against.
+ */
+export async function createSession(input: {
+  displayName: string
+  language: LanguageId
+}): Promise<CreatedSession> {
+  const now = Date.now()
+  const { token, participant } = newParticipant('teacher', input.displayName, now)
+
+  const id = newId()
+  const joinCode = await claimFreshJoinCode(id)
+
+  const session: Session = {
+    id,
+    joinCode,
+    language: input.language,
+    ownerId: participant.id,
+    notebook: { cells: [] },
+    participants: { [participant.id]: participant },
+    workspaces: {},
+    createdAt: now,
+    updatedAt: now,
+    expiresAt: expiryFor(now, now),
+  }
+
+  await sessionStore.set(session)
+  await sessionStore.putToken(participant.tokenHash, {
+    sessionId: session.id,
+    participantId: participant.id,
+  })
+
+  return { session, token, participant }
+}
+
+/**
+ * Retries on collision rather than trusting 30^8 to be big enough.
+ *
+ * The birthday bound is not the danger — a duplicate is astronomically
+ * unlikely with only thousands of live codes — but "astronomically unlikely"
+ * and "cannot happen" are different, and the failure mode of the difference is
+ * one teacher's students being routed into another teacher's classroom. Four
+ * attempts costs nothing and turns an improbable silent misrouting into an
+ * impossible one.
+ */
+async function claimFreshJoinCode(sessionId: string): Promise<string> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const code = generateJoinCode()
+    if (await sessionStore.claimJoinCode(code, sessionId)) return code
+  }
+  // Five collisions in a row means the keyspace is somehow exhausted or the
+  // store is misbehaving. Refusing is correct; silently reusing a code is not.
+  throw new Error('Could not allocate a unique join code')
+}
+
+/**
+ * Why a join did not happen.
+ *
+ * `detail` is for the SERVER LOG ONLY and is never serialised into a response.
+ * Every one of these becomes the same opaque failure to the client, because the
+ * differences between them are exactly the facts an attacker wants: "expired"
+ * confirms that a code was real, "full" confirms a session exists and is
+ * popular. Keeping the real reason around for operators, in a field that no
+ * route reads, is what lets the outside view be uniform without making the
+ * inside undebuggable.
+ */
+export interface JoinFailure {
+  ok: false
+  detail: 'unknown-code' | 'expired' | 'full'
+}
+
+export type JoinResult = ({ ok: true } & CreatedSession) | JoinFailure
+
+export async function joinSession(input: {
+  joinCode: string
+  displayName: string
+}): Promise<JoinResult> {
+  const sessionId = await sessionStore.resolveJoinCode(input.joinCode)
+  if (!sessionId) return { ok: false, detail: 'unknown-code' }
+
+  return serialise(sessionId, async (): Promise<JoinResult> => {
+    const session = await getLiveSession(sessionId)
+    if (!session) return { ok: false, detail: 'expired' }
+
+    if (Object.keys(session.participants).length >= MAX_PARTICIPANTS) {
+      return { ok: false, detail: 'full' }
+    }
+
+    const now = Date.now()
+    const { token, participant } = newParticipant('student', input.displayName, now)
+
+    session.participants[participant.id] = participant
+    // The private fork. Taken from the teacher's canonical notebook AS IT IS
+    // NOW, which is what makes late joiners start from the current lesson
+    // rather than an empty page.
+    session.workspaces[participant.id] = forkDoc(session.notebook)
+    session.updatedAt = now
+    session.expiresAt = expiryFor(session.createdAt, now)
+
+    await sessionStore.set(session)
+    await sessionStore.putToken(participant.tokenHash, {
+      sessionId: session.id,
+      participantId: participant.id,
+    })
+
+    return { ok: true, session, token, participant }
+  })
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Authentication
+ * ────────────────────────────────────────────────────────────────────────── */
+
+export interface Authenticated {
+  session: Session
+  participant: Participant
+}
+
+/**
+ * Turns a bearer token plus the session id from the URL into an identity.
+ *
+ * Returns null for every failure, with no distinction between them, and the
+ * set of failures it flattens is deliberate:
+ *
+ *   - no such token
+ *   - a valid token for a DIFFERENT session than the URL names
+ *   - a valid token whose session has expired or been deleted
+ *   - a valid token whose participant is no longer in the session
+ *
+ * The second is the interesting one. A participant of session A asking about
+ * session B must not be able to tell whether B exists — otherwise any student
+ * with a legitimate token becomes an oracle for enumerating session ids. So the
+ * check is made against the TOKEN's session id and short-circuits before the
+ * URL's session is ever looked up: the answer cannot depend on whether B is
+ * real, because B is never fetched.
+ *
+ * Note also that `role` is read from the participant record inside the session,
+ * never from the token index. The token answers "who", and only the session
+ * answers "what may they do".
+ */
+export async function authenticate(
+  rawToken: string | null,
+  urlSessionId: string,
+): Promise<Authenticated | null> {
+  if (!rawToken) return null
+
+  const ref = await sessionStore.resolveToken(hashToken(rawToken))
+  if (!ref) return null
+  if (ref.sessionId !== urlSessionId) return null
+
+  const session = await getLiveSession(ref.sessionId)
+  if (!session) return null
+
+  const participant = session.participants[ref.participantId]
+  if (!participant) return null
+
+  return { session, participant }
+}
+
+/** True when this participant owns this session. The only ownership test. */
+export function isOwner(session: Session, participant: Participant): boolean {
+  return participant.id === session.ownerId
+}
+
+/**
+ * Keeps the idle clock honest without a store write per request.
+ *
+ * Reads have to count as activity — a class watching the teacher work is not
+ * idle — but writing `updatedAt` on every authenticated request would put a
+ * serialised write in front of every read. Throttling to once a minute makes
+ * the idle timeout accurate to within a minute, against a default TTL of four
+ * hours.
+ */
+export async function touchSession(sessionId: string): Promise<void> {
+  await serialise(sessionId, async () => {
+    const session = await sessionStore.get(sessionId)
+    if (!session) return
+
+    const now = Date.now()
+    if (now - session.updatedAt < ACTIVITY_WRITE_THROTTLE_MS) return
+
+    session.updatedAt = now
+    session.expiresAt = expiryFor(session.createdAt, now)
+    await sessionStore.set(session)
+  })
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Reads
+ * ────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * The document this participant owns.
+ *
+ * TAKES NO IDENTIFIER. Which document comes back is a function of the
+ * authenticated participant and nothing else, so there is no parameter for a
+ * caller to tamper with — the whole class of "change the id in the request and
+ * read someone else's work" is not defended against here, it is unrepresentable.
+ *
+ * The teacher's document is the canonical notebook itself; a student's is their
+ * private fork.
+ */
+export function ownDocument(
+  session: Session,
+  participant: Participant,
+): NotebookDoc {
+  if (isOwner(session, participant)) return session.notebook
+
+  const workspace = session.workspaces[participant.id]
+  if (!workspace) {
+    // Every non-owner gets a fork at join time, so this is unreachable unless
+    // the two have drifted apart. Throwing beats inventing an empty document,
+    // which would silently present a student with a blank page and accept
+    // edits into it.
+    throw new Error(`Participant ${participant.id} has no workspace`)
+  }
+  return workspace
+}
+
+/**
+ * A student's fork, read by the teacher.
+ *
+ * The one route in the system that accepts a participant id, and therefore the
+ * one place an IDOR could exist. `isOwner` is checked by the caller before this
+ * runs; the signature demands the acting participant precisely so that calling
+ * it without one is not something you can do by forgetting.
+ */
+export function studentDocument(
+  session: Session,
+  actor: Participant,
+  targetParticipantId: string,
+): NotebookDoc | null {
+  if (!isOwner(session, actor)) return null
+  return session.workspaces[targetParticipantId] ?? null
+}
+
+/** What a participant is told about themselves and their session. */
+export interface SessionView {
+  sessionId: string
+  /** Only ever sent to the owner — see the route. */
+  joinCode?: string
+  language: LanguageId
+  role: Participant['role']
+  participantId: string
+  displayName: string
+  expiresAt: number
+}
+
+export function viewFor(session: Session, participant: Participant): SessionView {
+  const owner = isOwner(session, participant)
+  return {
+    sessionId: session.id,
+    // A student holding the join code is not itself a breach — they used one to
+    // get in — but re-sending it on every response turns one leaked screenshot
+    // of a student's DevTools into a durable invitation. It is the teacher's to
+    // share, so it goes only to the teacher.
+    ...(owner ? { joinCode: session.joinCode } : {}),
+    language: session.language,
+    role: participant.role,
+    participantId: participant.id,
+    displayName: participant.displayName,
+    expiresAt: session.expiresAt,
+  }
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * The write path
+ * ────────────────────────────────────────────────────────────────────────── */
+
+export type ActionRejection = DocRejection | 'FORBIDDEN' | 'SESSION_GONE'
+
+export type ActionResult =
+  | { ok: true; doc: NotebookDoc; language: LanguageId }
+  | { ok: false; reason: ActionRejection }
+
+/**
+ * THE CHOKEPOINT. Every mutation of every document goes through this function.
+ *
+ * It is deliberately transport-agnostic: it takes an identity and an action and
+ * returns a result, with no request, no response and no socket in its
+ * signature. Phase 3b's socket handlers call this exact function, so the
+ * authorization written and attacked here is the authorization that runs then —
+ * rather than a second implementation that has to be kept in agreement with
+ * this one.
+ *
+ * Two rules, and they are the whole authorization model:
+ *
+ *  1. WHICH DOCUMENT is derived from the identity, never from the action. A
+ *     student's action can only ever reach that student's fork, because
+ *     `ownDocument` takes no identifier and the action type has nowhere to put
+ *     one. This is what makes shared cell ids safe: every fork is a copy of the
+ *     teacher's notebook and therefore contains the same cell ids, so a cell id
+ *     is public knowledge — it selects WITHIN a document that has already been
+ *     decided, and it cannot select the document.
+ *
+ *  2. SESSION-LEVEL ACTIONS REQUIRE OWNERSHIP. The language is a property of
+ *     the session, shared by everyone in it, so changing it is the teacher's.
+ *     The check is against `session.ownerId`, which was written at creation and
+ *     is not writable by anything.
+ */
+export async function applyAction(
+  sessionId: string,
+  participantId: string,
+  action: ActionInput,
+): Promise<ActionResult> {
+  return serialise(sessionId, async (): Promise<ActionResult> => {
+    // Re-read inside the lock. The session handed to the route by the auth
+    // middleware is a copy taken before this request queued, and acting on it
+    // would write back a view of the world from before whoever went first.
+    const session = await getLiveSession(sessionId)
+    if (!session) return { ok: false, reason: 'SESSION_GONE' }
+
+    const participant = session.participants[participantId]
+    if (!participant) return { ok: false, reason: 'FORBIDDEN' }
+
+    const now = Date.now()
+
+    if (action.type === 'session/setLanguage') {
+      if (!isOwner(session, participant)) {
+        return { ok: false, reason: 'FORBIDDEN' }
+      }
+      session.language = action.language
+      session.updatedAt = now
+      session.expiresAt = expiryFor(session.createdAt, now)
+      await sessionStore.set(session)
+      return { ok: true, doc: ownDocument(session, participant), language: session.language }
+    }
+
+    const owner = isOwner(session, participant)
+    const target = ownDocument(session, participant)
+
+    const result = applyDocAction(target, action satisfies DocAction)
+    if (!result.ok) return result
+
+    // Written back to the one slot this participant owns. A student's branch
+    // cannot name `session.notebook`, and the owner's cannot name a workspace.
+    if (owner) session.notebook = result.doc
+    else session.workspaces[participant.id] = result.doc
+
+    session.updatedAt = now
+    session.expiresAt = expiryFor(session.createdAt, now)
+    await sessionStore.set(session)
+
+    return { ok: true, doc: result.doc, language: session.language }
+  })
+}
+
+/**
+ * Ends a session early. Owner only.
+ *
+ * Returns false rather than throwing for a non-owner, so the route decides the
+ * status code and this stays free of transport concerns.
+ */
+export async function endSession(
+  sessionId: string,
+  participantId: string,
+): Promise<boolean> {
+  return serialise(sessionId, async () => {
+    const session = await getLiveSession(sessionId)
+    if (!session) return false
+    if (session.ownerId !== participantId) return false
+
+    await reap(session)
+    return true
+  })
+}
+
+/** The teacher's roster. Never includes a token hash. */
+export function rosterFor(session: Session): {
+  participantId: string
+  displayName: string
+  role: Participant['role']
+  joinedAt: number
+}[] {
+  return Object.values(session.participants).map((p) => ({
+    participantId: p.id,
+    displayName: p.displayName,
+    role: p.role,
+    joinedAt: p.joinedAt,
+  }))
+}

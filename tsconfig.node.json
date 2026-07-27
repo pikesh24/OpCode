@@ -19,9 +19,13 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  // The Node-side of this package: build config plus the test suite, which
-  // runs in Node (it drives a browser rather than executing inside one).
-  // Without `test` here the suite is never typechecked, and a test that no
-  // longer compiles against the code it guards is worse than no test.
-  "include": ["vite.config.ts", "vitest.config.ts", "test"]
+  // The Node-side of this package: build config plus the browser-driving test
+  // suite, which runs in Node (it drives a browser rather than executing inside
+  // one). Without `test` here the suite is never typechecked, and a test that
+  // no longer compiles against the code it guards is worse than no test.
+  "include": ["vite.config.ts", "vitest.config.ts", "test"],
+  // Typechecked by tsconfig.app.json instead — it imports application modules
+  // through the `@/*` alias and must be held to the same `strict` settings as
+  // the code it tests. See the note there.
+  "exclude": ["test/notebook-reducer.test.ts"]
 }

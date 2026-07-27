@@ -1,4 +1,4 @@
-import type { ExecutionOutcome, ExecutionResult, LanguageId } from '@/types'
+import type { ExecutionOutcome, ExecutionResult } from '@/types'
 
 const API_BASE = import.meta.env.VITE_API_URL ?? 'http://localhost:4000'
 
@@ -22,19 +22,34 @@ interface ExecuteResponseBody extends ExecutionResult {
   outcome: ExecutionOutcome
 }
 
+/**
+ * Runs a cell.
+ *
+ * Execution moved under a session in phase 3a, so this now needs an identity —
+ * which is the whole point. The old unauthenticated route could only rate-limit
+ * by IP address, and that meant thirty students behind one school NAT sharing a
+ * single budget of twenty runs a minute.
+ *
+ * The request carries CODE AND NOTHING ELSE. Language is a property of the
+ * session and the server reads it from there; sending it is now a 400 rather
+ * than a value that gets ignored, so a student cannot run Python in a C++
+ * lesson or probe which runtimes exist.
+ */
 export async function executeCell(
+  sessionId: string,
+  token: string,
   code: string,
-  language: LanguageId,
   signal?: AbortSignal,
 ): Promise<ExecuteOutcome> {
-  // The request carries a friendly language id and nothing else. Runtime,
-  // version and timeouts are the server's to decide.
   let response: Response
   try {
-    response = await fetch(`${API_BASE}/api/execute`, {
+    response = await fetch(`${API_BASE}/api/sessions/${sessionId}/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, language }),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ code }),
       signal: signal
         ? AbortSignal.any([signal, AbortSignal.timeout(CLIENT_TIMEOUT_MS)])
         : AbortSignal.timeout(CLIENT_TIMEOUT_MS),
@@ -52,6 +67,11 @@ export async function executeCell(
       throw new ExecutionError(
         'Code execution is temporarily unavailable. Please try again.',
       )
+    }
+    // The server does not distinguish an unknown session from an expired one or
+    // from a token that is not ours, so neither can this.
+    if (response.status === 404) {
+      throw new ExecutionError('This session has ended. Rejoin to keep working.')
     }
     throw new ExecutionError('The execution server rejected this request.')
   }

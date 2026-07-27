@@ -12,11 +12,19 @@ import type { Session, SessionStore } from '../src/session/store.js'
  * store rather than in whichever handler happened to depend on the difference.
  */
 
+const NOW = 1_700_000_000_000
+
 const make = (id: string, over: Partial<Session> = {}): Session => ({
   id,
+  joinCode: `CODE${id.toUpperCase().padEnd(4, 'X').slice(0, 4)}`,
   language: 'python',
-  createdAt: 1_700_000_000_000,
-  updatedAt: 1_700_000_000_000,
+  ownerId: `${id}-owner`,
+  notebook: { cells: [] },
+  participants: {},
+  workspaces: {},
+  createdAt: NOW,
+  updatedAt: NOW,
+  expiresAt: NOW + 3_600_000,
   ...over,
 })
 
@@ -129,10 +137,164 @@ describe('MemorySessionStore', () => {
       store.set(make('a')),
       store.delete('a'),
       store.list(),
+      store.claimJoinCode('CODEZZZZ', 'a'),
+      store.resolveJoinCode('CODEZZZZ'),
+      store.releaseJoinCode('CODEZZZZ'),
+      store.putToken('hash', { sessionId: 'a', participantId: 'p' }),
+      store.resolveToken('hash'),
+      store.dropTokensForSession('a'),
     ]
     for (const call of calls) {
       expect(typeof (call as Promise<unknown>).then).toBe('function')
     }
     await Promise.all(calls)
+  })
+
+  /**
+   * The shallow-copy trap, one level down.
+   *
+   * Phase 2's copy tests could not tell a spread from a `structuredClone`,
+   * because a Session was flat. It is not flat any more: it carries the
+   * canonical notebook, the participant map and every student's workspace. A
+   * shallow copy would share all three, so a handler mutating what it believed
+   * was its own copy would be writing into the store — and in the case of
+   * `notebook`, writing into the TEACHER'S canonical document from a student's
+   * request, without any authorization check being wrong.
+   */
+  describe('nested state is copied, not shared', () => {
+    const withContent = (id: string) =>
+      make(id, {
+        notebook: { cells: [{ id: 'c1', code: 'canonical', originalCode: 'canonical' }] },
+        participants: {
+          p1: {
+            id: 'p1',
+            role: 'student',
+            displayName: 'Alice',
+            tokenHash: 'deadbeef',
+            joinedAt: NOW,
+            lastSeenAt: NOW,
+          },
+        },
+        workspaces: {
+          p1: { cells: [{ id: 'c1', code: 'alice', originalCode: 'canonical' }] },
+        },
+      })
+
+    test('mutating a returned notebook does not reach the store', async () => {
+      await store.set(withContent('a'))
+
+      const got = await store.get('a')
+      got!.notebook.cells[0]!.code = 'HIJACKED'
+
+      const again = await store.get('a')
+      expect(again!.notebook.cells[0]!.code).toBe('canonical')
+    })
+
+    test('mutating a returned workspace does not reach the store', async () => {
+      await store.set(withContent('a'))
+
+      const got = await store.get('a')
+      got!.workspaces.p1!.cells[0]!.code = 'HIJACKED'
+
+      const again = await store.get('a')
+      expect(again!.workspaces.p1!.cells[0]!.code).toBe('alice')
+    })
+
+    test('mutating a returned participant does not reach the store', async () => {
+      await store.set(withContent('a'))
+
+      const got = await store.get('a')
+      got!.participants.p1!.role = 'teacher'
+
+      const again = await store.get('a')
+      expect(again!.participants.p1!.role).toBe('student')
+    })
+
+    test('mutating nested state after set does not write through', async () => {
+      const session = withContent('a')
+      await store.set(session)
+
+      session.notebook.cells[0]!.code = 'HIJACKED'
+      session.participants.p1!.role = 'teacher'
+
+      const stored = await store.get('a')
+      expect(stored!.notebook.cells[0]!.code).toBe('canonical')
+      expect(stored!.participants.p1!.role).toBe('student')
+    })
+  })
+
+  /**
+   * The join-code index.
+   *
+   * `claimJoinCode` is set-if-absent in ONE step. Written as a `has` then a
+   * `set` it would be a race in which two teachers creating sessions in the
+   * same tick both see "free" and the second silently steals the first's code —
+   * sending one teacher's students into a stranger's classroom. Unreachable on
+   * a single Node thread and entirely reachable across two instances, which is
+   * what this signature exists to survive.
+   */
+  describe('join code index', () => {
+    test('claim then resolve round-trips', async () => {
+      expect(await store.claimJoinCode('ABCD2345', 'session-1')).toBe(true)
+      expect(await store.resolveJoinCode('ABCD2345')).toBe('session-1')
+    })
+
+    test('resolve returns null for a code never claimed', async () => {
+      expect(await store.resolveJoinCode('NOPE2345')).toBeNull()
+    })
+
+    test('a second claim of the same code fails and does not steal it', async () => {
+      await store.claimJoinCode('ABCD2345', 'session-1')
+
+      expect(await store.claimJoinCode('ABCD2345', 'session-2')).toBe(false)
+      expect(await store.resolveJoinCode('ABCD2345')).toBe('session-1')
+    })
+
+    test('release puts a code back in circulation', async () => {
+      await store.claimJoinCode('ABCD2345', 'session-1')
+      await store.releaseJoinCode('ABCD2345')
+
+      expect(await store.resolveJoinCode('ABCD2345')).toBeNull()
+      expect(await store.claimJoinCode('ABCD2345', 'session-2')).toBe(true)
+    })
+  })
+
+  describe('token index', () => {
+    test('put then resolve round-trips', async () => {
+      await store.putToken('hash-1', { sessionId: 's1', participantId: 'p1' })
+      expect(await store.resolveToken('hash-1')).toEqual({
+        sessionId: 's1',
+        participantId: 'p1',
+      })
+    })
+
+    test('resolve returns null for an unknown hash', async () => {
+      expect(await store.resolveToken('never-issued')).toBeNull()
+    })
+
+    /**
+     * The identity index is the one table where a stray write is a privilege
+     * change, so it must not hand out live references either.
+     */
+    test('resolve does not hand back a live reference', async () => {
+      await store.putToken('hash-1', { sessionId: 's1', participantId: 'p1' })
+
+      const ref = await store.resolveToken('hash-1')
+      ref!.participantId = 'someone-else'
+
+      expect((await store.resolveToken('hash-1'))?.participantId).toBe('p1')
+    })
+
+    test('dropTokensForSession removes only that session’s tokens', async () => {
+      await store.putToken('h1', { sessionId: 's1', participantId: 'p1' })
+      await store.putToken('h2', { sessionId: 's1', participantId: 'p2' })
+      await store.putToken('h3', { sessionId: 's2', participantId: 'p3' })
+
+      await store.dropTokensForSession('s1')
+
+      expect(await store.resolveToken('h1')).toBeNull()
+      expect(await store.resolveToken('h2')).toBeNull()
+      expect(await store.resolveToken('h3')).not.toBeNull()
+    })
   })
 })

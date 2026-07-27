@@ -204,6 +204,50 @@ export class Browser {
     }
   }
 
+  /**
+   * Clicks the first element whose trimmed text content matches exactly.
+   *
+   * Exact match rather than `includes`, because the gate's two mode buttons
+   * ("join a session" / "start a session") would both match a loose search for
+   * "session" and the test would silently drive the wrong one.
+   */
+  async clickByText(text: string): Promise<void> {
+    const outcome = await this.evaluate<string>(`(() => {
+      const el = [...document.querySelectorAll('button')]
+        .find(b => b.textContent?.trim() === ${JSON.stringify(text)});
+      if (!el) return 'MISSING';
+      el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+      return 'ok';
+    })()`)
+
+    if (outcome === 'MISSING') throw new Error(`No button with text "${text}"`)
+  }
+
+  /**
+   * Types into a React-controlled input.
+   *
+   * Assigning to `el.value` is not enough and this is the classic trap: React
+   * overrides the `value` property on the element instance to track its own
+   * state, so a direct assignment updates what the user sees while React's
+   * `onChange` never fires — the component's state stays empty and the form
+   * submits blank. Calling the PROTOTYPE's setter writes through the override,
+   * after which a bubbling `input` event is what React actually listens for.
+   */
+  async fill(selector: string, value: string): Promise<void> {
+    const outcome = await this.evaluate<string>(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return 'MISSING';
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, 'value',
+      ).set;
+      setter.call(el, ${JSON.stringify(value)});
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return 'ok';
+    })()`)
+
+    if (outcome === 'MISSING') throw new Error(`No element matching "${selector}"`)
+  }
+
   async close(): Promise<void> {
     try {
       this.#socket.close()

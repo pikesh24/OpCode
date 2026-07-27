@@ -1,12 +1,19 @@
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { createServer, type ViteDevServer } from 'vite'
 
+import { probeApi, REQUIRE_API } from './helpers/api.js'
 import { Browser } from './helpers/cdp.js'
 import { findChrome, REQUIRE_BROWSER } from './helpers/chrome.js'
 
 /**
- * REQUIRES A CHROMIUM BROWSER. Does NOT require Piston or the API server —
+ * REQUIRES A CHROMIUM BROWSER AND THE API SERVER. Does not require Piston —
  * nothing here runs code, it only mounts, moves and unmounts cells.
+ *
+ * The API dependency is new in phase 3a and is not incidental: the notebook now
+ * lives inside a session, so there is no notebook to mount until a session
+ * exists. The suite therefore drives the real gate — name, "start a session",
+ * submit — which makes it the only test that exercises session creation the way
+ * a teacher actually does it.
  *
  * This is the suite that guards cleanup. A React component that acquires
  * something on mount and fails to release it on unmount is invisible in normal
@@ -29,6 +36,8 @@ import { findChrome, REQUIRE_BROWSER } from './helpers/chrome.js'
  */
 
 const browserPreflight = findChrome()
+const apiPreflight = await probeApi()
+const canRun = browserPreflight.ok && apiPreflight.ok
 
 let vite: ViteDevServer
 let browser: Browser
@@ -51,7 +60,7 @@ function failureReport(): string {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 900))
 
 beforeAll(async () => {
-  if (!browserPreflight.ok) return
+  if (!canRun) return
 
   vite = await createServer({ server: { port: 0 }, logLevel: 'error' })
   await vite.listen()
@@ -60,8 +69,27 @@ beforeAll(async () => {
 
   browser = await Browser.launch(browserPreflight.executable!)
   await browser.goto(url)
+
+  /**
+   * Through the gate as a teacher.
+   *
+   * A fresh page has no token in `sessionStorage` and no session id in the URL
+   * fragment, so the app opens at the gate — which is itself worth asserting,
+   * since the alternative would mean a notebook reachable without a session.
+   */
+  await browser.waitFor(
+    'document.querySelector(\'input[placeholder="Ada Lovelace"]\') !== null',
+    'the session gate',
+  )
+
+  await browser.clickByText('start a session')
+  await browser.fill('input[placeholder="Ada Lovelace"]', 'Lifecycle Test')
+  await browser.clickByText('Start session')
+
   // Monaco is served as raw ESM in dev (see optimizeDeps in vite.config.ts), so
-  // a cold first load pulls a lot of modules. Hence the generous wait.
+  // a cold first load pulls a lot of modules. Hence the generous wait. The two
+  // cells are seeded by the client through ordinary insert actions once the
+  // session exists — see `seed` in useSession.ts.
   await browser.waitFor(`${EDITORS} >= 2`, 'the initial two editors to mount')
   await settle()
 }, 120_000)
@@ -78,7 +106,14 @@ test.runIf(!browserPreflight.ok && REQUIRE_BROWSER)(
   },
 )
 
-describe.skipIf(!browserPreflight.ok).sequential('notebook cell lifecycle', () => {
+test.runIf(!apiPreflight.ok && REQUIRE_API)(
+  'PREFLIGHT: the API server must be reachable because REQUIRE_API=1',
+  () => {
+    expect.unreachable(apiPreflight.reason)
+  },
+)
+
+describe.skipIf(!canRun).sequential('notebook cell lifecycle', () => {
   /**
    * These run in order and share one page on purpose. The bug class being
    * hunted is cumulative — it appears on the second mount, or after an

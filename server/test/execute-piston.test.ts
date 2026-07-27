@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 
 import { createApp } from '../src/app.js'
-import { execute, listen, type TestServer } from './helpers/server.js'
+import { createSession } from '../src/session/service.js'
+import { execute, listen, type Runner, type TestServer } from './helpers/server.js'
 import { probePiston, REQUIRE_PISTON } from './helpers/preflight.js'
 
 /**
@@ -13,7 +14,7 @@ import { probePiston, REQUIRE_PISTON } from './helpers/preflight.js'
  * bash exit code, and a mock asserting our own assumptions about those would
  * pass forever while the real mapping rotted.
  *
- * Kept deliberately under the 20-executions-per-minute rate limit.
+ * Kept deliberately under the 20-executions-per-minute per-participant limit.
  */
 
 // The banner for a skipped run is printed by globalSetup, which runs in the
@@ -23,9 +24,25 @@ const preflight = await probePiston()
 
 let server: TestServer
 
+/**
+ * Execution requires an identity as of phase 3a, so these tests need a session.
+ *
+ * It is created through the SERVICE rather than the route, because the route is
+ * capped at ten creations per minute per address — a limit about abuse, which
+ * this fixture is not, and which would otherwise fail tests for a reason
+ * unrelated to what they check.
+ *
+ * The language now comes from the session and the request body carries code
+ * only, so this is also what pins every program below to Python.
+ */
+let runner: Runner
+
 beforeAll(async () => {
   if (!preflight.ok) return
   server = await listen(createApp())
+
+  const created = await createSession({ displayName: 'Test', language: 'python' })
+  runner = { sessionId: created.session.id, token: created.token }
 })
 
 afterAll(async () => {
@@ -51,8 +68,8 @@ describe.skipIf(!preflight.ok)('outcome classification', () => {
   test('a normal program is `ok` and exits 0', async () => {
     const { status, body } = await execute(
       server.url,
+      runner,
       'print("hello, opcode")',
-      'python',
     )
 
     expect(status).toBe(200)
@@ -68,8 +85,8 @@ describe.skipIf(!preflight.ok)('outcome classification', () => {
     // looking for a resource problem they do not have.
     const { body } = await execute(
       server.url,
+      runner,
       'import sys\nsys.exit(3)',
-      'python',
     )
 
     expect(body.outcome).toBe('ok')
@@ -77,7 +94,7 @@ describe.skipIf(!preflight.ok)('outcome classification', () => {
   })
 
   test('an infinite loop is `timeout`', async () => {
-    const { body } = await execute(server.url, 'while True: pass', 'python')
+    const { body } = await execute(server.url, runner, 'while True: pass')
 
     expect(body.outcome).toBe('timeout')
     // Regression guard for the bug this classifier was written to fix: a
@@ -91,8 +108,8 @@ describe.skipIf(!preflight.ok)('outcome classification', () => {
   test('an oversized allocation is `memoryLimit`, not a crash', async () => {
     const { body } = await execute(
       server.url,
+      runner,
       'x = bytearray(200 * 1024 * 1024)\nprint(len(x))',
-      'python',
     )
 
     expect(body.outcome).toBe('memoryLimit')
@@ -106,8 +123,8 @@ describe.skipIf(!preflight.ok)('outcome classification', () => {
   test('runaway printing is `outputLimit`, not `timeout`', async () => {
     const { body } = await execute(
       server.url,
+      runner,
       'print("A" * 5_000_000)',
-      'python',
     )
 
     // The specific mislabelling this replaced: an output-limit kill also
@@ -119,7 +136,7 @@ describe.skipIf(!preflight.ok)('outcome classification', () => {
   test('the applied limits come back with every result', async () => {
     // The UI quotes these instead of keeping its own copy, so a student can
     // never be shown a limit that differs from the one actually enforced.
-    const { body } = await execute(server.url, 'print(1)', 'python')
+    const { body } = await execute(server.url, runner, 'print(1)')
 
     expect(body.limits.runTimeoutMs).toBeGreaterThan(0)
     expect(body.limits.runMemoryBytes).toBeGreaterThan(0)
@@ -139,8 +156,8 @@ describe.skipIf(!preflight.ok)('truncation is reported out of band', () => {
   test('output past the cap sets the flag', async () => {
     const { body } = await execute(
       server.url,
+      runner,
       'print("A" * 100_000)',
-      'python',
     )
 
     expect(body.truncated).toBe(true)
@@ -150,8 +167,8 @@ describe.skipIf(!preflight.ok)('truncation is reported out of band', () => {
   test('the cut stream carries no marker of its own', async () => {
     const { body } = await execute(
       server.url,
+      runner,
       'print("A" * 100_000)',
-      'python',
     )
 
     // The whole point: nothing is appended to the student's output.
@@ -165,8 +182,8 @@ describe.skipIf(!preflight.ok)('truncation is reported out of band', () => {
     // byte-identical to a genuine truncation. It must now be distinguishable.
     const { body } = await execute(
       server.url,
+      runner,
       `print("${FORMER_MARKER}")`,
-      'python',
     )
 
     expect(body.truncated).toBe(false)
@@ -176,7 +193,7 @@ describe.skipIf(!preflight.ok)('truncation is reported out of band', () => {
   })
 
   test('ordinary output is not flagged', async () => {
-    const { body } = await execute(server.url, 'print("short")', 'python')
+    const { body } = await execute(server.url, runner, 'print("short")')
     expect(body.truncated).toBe(false)
   })
 })

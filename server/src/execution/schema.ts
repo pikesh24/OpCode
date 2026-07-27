@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import { LANGUAGE_IDS } from './languages.js'
 
 /**
  * `.strict()` is load-bearing, not tidiness: it rejects a body that smuggles in
@@ -7,11 +6,19 @@ import { LANGUAGE_IDS } from './languages.js'
  * at the edge with a 400 instead of being silently dropped. A silent drop would
  * work fine today and become a vulnerability the day someone spreads the body
  * into the Piston payload.
+ *
+ * `language` was removed in phase 3a and is now REJECTED rather than ignored.
+ * Language is a property of the session, so the server reads it from the stored
+ * session and the client has nothing to say about it. Accepting the field and
+ * discarding it would have been the quiet option, and quietly discarding an
+ * authorization-relevant input is how a field comes back to life later — some
+ * refactor spreads the body, and suddenly a student in a C++ lesson can pick
+ * their own runtime again. A 400 says plainly that this is not the client's to
+ * set.
  */
 export const executeRequestSchema = z
   .object({
     code: z.string().max(100_000),
-    language: z.enum(LANGUAGE_IDS),
   })
   .strict()
 

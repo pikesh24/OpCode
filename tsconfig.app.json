@@ -26,5 +26,16 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  // `src`, plus the unit tests OF src.
+  //
+  // The reducer test belongs here rather than with the Node-side suite even
+  // though Vitest runs it in Node, because what it typechecks against is
+  // application code: it needs the `@/*` path mapping and the same `strict`
+  // settings the code under test is written under. Checked with weaker options
+  // than the module it guards, a test can compile while asserting something the
+  // real build would reject.
+  //
+  // The browser-driving tests stay in tsconfig.node.json — they import no `@/`
+  // module and talk to the app over the DevTools protocol.
+  "include": ["src", "test/notebook-reducer.test.ts"]
 }
