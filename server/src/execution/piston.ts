@@ -43,10 +43,29 @@ interface PistonExecuteResponse {
   compile?: PistonStage
 }
 
-function truncate(value: string | undefined): string {
-  if (!value) return ''
-  if (value.length <= MAX_STREAM_BYTES) return value
-  return `${value.slice(0, MAX_STREAM_BYTES)}\n… output truncated`
+interface ClampedStream {
+  text: string
+  truncated: boolean
+}
+
+/**
+ * Caps a stream, reporting the fact that it was cut OUT OF BAND.
+ *
+ * This previously appended `… output truncated` to the stream itself, which
+ * made the marker worthless as evidence: stdout is written by the student's
+ * program, so a program that simply prints that line produces a byte-identical
+ * response, and a program that legitimately overflows can be made to look like
+ * it didn't by what it prints. There is no way to tell the two apart downstream.
+ *
+ * The truncation flag is ours — derived from a length we measured, carried on a
+ * field the sandbox cannot write — so the UI can state it as fact. Same rule as
+ * the outcome classification: never derive a fact from a channel the untrusted
+ * party controls.
+ */
+function clamp(value: string | undefined): ClampedStream {
+  if (!value) return { text: '', truncated: false }
+  if (value.length <= MAX_STREAM_BYTES) return { text: value, truncated: false }
+  return { text: value.slice(0, MAX_STREAM_BYTES), truncated: true }
 }
 
 function nullableNumber(value: number | null | undefined): number | null {
@@ -280,10 +299,14 @@ export async function execute(
     stderr = ''
   }
 
+  const clampedStdout = clamp(run.stdout)
+  const clampedStderr = clamp(stderr)
+  const clampedCompile = clamp(compileOutput)
+
   return {
-    stdout: truncate(run.stdout),
-    stderr: truncate(stderr),
-    compileOutput: truncate(compileOutput),
+    stdout: clampedStdout.text,
+    stderr: clampedStderr.text,
+    compileOutput: clampedCompile.text,
     exitCode: nullableNumber(run.code),
     signal,
     cpuTime,
@@ -294,5 +317,11 @@ export async function execute(
       runMemoryBytes: limits.runMemoryBytes,
     },
     compileFailed,
+    // One flag for all three streams: the student is told their output was cut,
+    // and which stream it was is visible from the output itself.
+    truncated:
+      clampedStdout.truncated ||
+      clampedStderr.truncated ||
+      clampedCompile.truncated,
   }
 }

@@ -1,0 +1,24 @@
+import { defineConfig } from 'vitest/config'
+
+/**
+ * Separate from vite.config.ts on purpose. The browser suite starts a REAL dev
+ * server from vite.config.ts as part of the test; if Vitest also loaded that
+ * config for its own transform pipeline, the app's plugins and Monaco's
+ * optimizeDeps exclusion would be applied to the Node-side test files too,
+ * where they mean nothing.
+ */
+export default defineConfig({
+  test: {
+    include: ['test/**/*.test.ts'],
+    /**
+     * A cold dev-server boot plus a headless Chrome launch plus Monaco's
+     * unbundled module graph is comfortably slower than any default.
+     */
+    testTimeout: 60_000,
+    hookTimeout: 120_000,
+    // One browser and one dev server at a time.
+    fileParallelism: false,
+    maxWorkers: 1,
+    globalSetup: ['./test/globalSetup.ts'],
+  },
+})

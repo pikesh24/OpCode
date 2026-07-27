@@ -55,6 +55,15 @@ export interface ExecutionResult {
    */
   limits: AppliedLimits
   compileFailed: boolean
+  /**
+   * True when the server cut the output at its forwarding cap. Mirrors the
+   * server's `truncated`.
+   *
+   * Rendered as a Notice, never as part of the output text — the whole point of
+   * this field is that it is the server's word and not the program's, so it
+   * must not be shown in a way a program could imitate.
+   */
+  truncated: boolean
 }
 
 /**

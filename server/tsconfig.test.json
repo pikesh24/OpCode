@@ -1,0 +1,13 @@
+{
+  // Typechecks the suite alongside the source it guards.
+  //
+  // Separate from tsconfig.json because that one is the BUILD: it sets
+  // `rootDir: src` and emits to dist, and pulling `test` into it would both
+  // break rootDir and ship the tests. This config emits nothing.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src", "test", "vitest.config.ts"]
+}

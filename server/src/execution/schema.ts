@@ -60,4 +60,17 @@ export interface ExecuteResponse {
   outcome: ExecutionOutcome
   limits: AppliedLimits
   compileFailed: boolean
+  /**
+   * True when we cut a stream at our own forwarding cap.
+   *
+   * A separate field rather than a marker appended to stdout, because stdout is
+   * written by the student's program: a marker inside it can be forged by
+   * printing it and hidden by not overflowing, so it proves nothing. This is
+   * measured server-side and travels on a field no sandbox can reach.
+   *
+   * Distinct from `outcome: 'outputLimit'`, which is the sandbox KILLING a
+   * program for printing too much. This is the program surviving while we
+   * forward only part of what it said. Both can be true at once.
+   */
+  truncated: boolean
 }

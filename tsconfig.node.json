@@ -19,5 +19,9 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["vite.config.ts"]
+  // The Node-side of this package: build config plus the test suite, which
+  // runs in Node (it drives a browser rather than executing inside one).
+  // Without `test` here the suite is never typechecked, and a test that no
+  // longer compiles against the code it guards is worse than no test.
+  "include": ["vite.config.ts", "vitest.config.ts", "test"]
 }

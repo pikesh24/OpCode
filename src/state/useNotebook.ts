@@ -50,8 +50,16 @@ export function useNotebook(initialLanguage: LanguageId): UseNotebookResult {
 
   // Lets `addCell` read the current language without taking it as a dependency,
   // which would rebuild the actions object and defeat the stable identity above.
+  //
+  // Synced from an effect rather than during render: writing a ref while
+  // rendering is a tearing hazard under concurrent React, which can render a
+  // component without ever committing it — that would leave the ref describing
+  // a state the user never saw. Only `addCell` reads it, from an event handler,
+  // which always runs after the commit that ran this effect.
   const languageRef = useRef(notebook.language)
-  languageRef.current = notebook.language
+  useEffect(() => {
+    languageRef.current = notebook.language
+  }, [notebook.language])
 
   // One in-flight run per cell. Re-running aborts the previous attempt, so a
   // slow first response can never overwrite a fast second one.

@@ -211,6 +211,22 @@ export function CellOutput({
         </Stream>
       )}
 
+      {/*
+        After the streams, because it describes where they stop. Its own Notice
+        rather than a line appended to the text: this is the server's statement
+        that it cut the output, and a student's program must not be able to
+        produce something indistinguishable from it by printing the same words.
+
+        Names no size for the same reason limitNotice doesn't — the forwarding
+        cap is the server's number and is not sent down, so quoting one here
+        would be a guess that silently becomes wrong.
+      */}
+      {result.truncated && (
+        <Notice tone="warn">
+          Output was too long — only the first part is shown.
+        </Notice>
+      )}
+
       {notice === null && !hasCompileOutput && !hasStdout && !hasStderr && (
         <Notice tone="stdout">no output</Notice>
       )}
