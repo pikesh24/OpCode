@@ -3,6 +3,7 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   GitBranchIcon,
+  Loader2Icon,
   PlayIcon,
   PlusIcon,
   RotateCcwIcon,
@@ -71,10 +72,16 @@ export const NotebookCell = memo(function NotebookCell({
 }: NotebookCellProps) {
   const forked = isForked(cell)
   const meta = LANGUAGES[language]
+  const running = cell.status === 'running'
 
   const handleChange = useCallback(
     (code: string) => actions.editCell(cell.id, code),
     [actions, cell.id],
+  )
+
+  const handleRun = useCallback(
+    () => actions.runCell(cell.id, cell.code),
+    [actions, cell.id, cell.code],
   )
 
   return (
@@ -160,13 +167,24 @@ export const NotebookCell = memo(function NotebookCell({
 
           <Tooltip>
             <TooltipTrigger asChild>
-              {/* Execution is wired to Judge0 in phase 2. */}
-              <Button variant="run" size="sm" aria-label="Run cell">
-                <PlayIcon />
-                Run
+              <Button
+                variant="run"
+                size="sm"
+                aria-label="Run cell"
+                onClick={handleRun}
+                disabled={running}
+              >
+                {running ? (
+                  <Loader2Icon className="animate-spin" />
+                ) : (
+                  <PlayIcon />
+                )}
+                {running ? 'Running' : 'Run'}
               </Button>
             </TooltipTrigger>
-            <TooltipContent>Run cell — not wired up yet</TooltipContent>
+            <TooltipContent>
+              {running ? 'Running…' : `Run this cell as ${meta.label}`}
+            </TooltipContent>
           </Tooltip>
         </div>
       </header>

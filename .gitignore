@@ -12,6 +12,14 @@ dist
 dist-ssr
 *.local
 
+.env
+.env.*
+!.env.example
+
+# Piston's data directory: installed language runtimes, several hundred MB of
+# interpreters and toolchains, plus per-job scratch space.
+piston-data/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

@@ -1,5 +1,11 @@
 import { LANGUAGES } from '@/lib/languages'
-import type { Cell, LanguageId, NotebookState } from '@/types'
+import type {
+  Cell,
+  ExecutionOutcome,
+  ExecutionResult,
+  LanguageId,
+  NotebookState,
+} from '@/types'
 
 /**
  * Every mutation of the notebook is one of these, and every one is a plain
@@ -18,8 +24,15 @@ export type NotebookAction =
   | { type: 'cell/delete'; id: string }
   | { type: 'cell/move'; id: string; direction: 'up' | 'down' }
   | { type: 'cell/edit'; id: string; code: string }
-  /** Dispatched by the Judge0 result handler in phase 2. */
-  | { type: 'cell/setResult'; id: string; output?: string; error?: string }
+  /** The three phases of an execution against the Piston-backed server. */
+  | { type: 'cell/runStarted'; id: string }
+  | {
+      type: 'cell/runFinished'
+      id: string
+      result: ExecutionResult
+      outcome: ExecutionOutcome
+    }
+  | { type: 'cell/runFailed'; id: string; message: string }
   | { type: 'cell/revert'; id: string }
 
 /**
@@ -33,6 +46,7 @@ export function createCell(language: LanguageId, code?: string): Cell {
     id: crypto.randomUUID(),
     code: initial,
     originalCode: initial,
+    status: 'idle',
   }
 }
 
@@ -86,12 +100,52 @@ export function notebookReducer(
       }
     }
 
-    case 'cell/setResult': {
+    case 'cell/runStarted': {
       return {
         ...state,
         cells: state.cells.map((c) =>
           c.id === action.id
-            ? { ...c, output: action.output, error: action.error }
+            ? {
+                ...c,
+                status: 'running',
+                result: undefined,
+                errorMessage: undefined,
+              }
+            : c,
+        ),
+      }
+    }
+
+    case 'cell/runFinished': {
+      return {
+        ...state,
+        cells: state.cells.map((c) =>
+          c.id === action.id
+            ? {
+                ...c,
+                // Every non-`ok` outcome is spelled the same as its cell
+                // status, so the reducer stays a pass-through: a limit added
+                // server-side needs no branch here, only a rendering.
+                status: action.outcome === 'ok' ? 'done' : action.outcome,
+                result: action.result,
+                errorMessage: undefined,
+              }
+            : c,
+        ),
+      }
+    }
+
+    case 'cell/runFailed': {
+      return {
+        ...state,
+        cells: state.cells.map((c) =>
+          c.id === action.id
+            ? {
+                ...c,
+                status: 'failed',
+                result: undefined,
+                errorMessage: action.message,
+              }
             : c,
         ),
       }
@@ -105,8 +159,9 @@ export function notebookReducer(
             ? {
                 ...c,
                 code: c.originalCode,
-                output: undefined,
-                error: undefined,
+                status: 'idle',
+                result: undefined,
+                errorMessage: undefined,
               }
             : c,
         ),

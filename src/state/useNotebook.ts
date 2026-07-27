@@ -1,5 +1,6 @@
-import { useMemo, useReducer, useRef, type Dispatch } from 'react'
+import { useEffect, useMemo, useReducer, useRef, type Dispatch } from 'react'
 
+import { ExecutionError, executeCell } from '@/lib/api'
 import type { LanguageId, NotebookState } from '@/types'
 import {
   createCell,
@@ -26,6 +27,11 @@ export interface NotebookActions {
   moveCell: (id: string, direction: 'up' | 'down') => void
   editCell: (id: string, code: string) => void
   revertCell: (id: string) => void
+  /**
+   * Takes the code rather than reading it from state, so this whole object can
+   * stay referentially stable — see the note above.
+   */
+  runCell: (id: string, code: string) => void
 }
 
 export interface UseNotebookResult {
@@ -47,9 +53,26 @@ export function useNotebook(initialLanguage: LanguageId): UseNotebookResult {
   const languageRef = useRef(notebook.language)
   languageRef.current = notebook.language
 
-  // `dispatch` and `languageRef` are stable, so this is built exactly once.
-  const actions = useMemo<NotebookActions>(
-    () => ({
+  // One in-flight run per cell. Re-running aborts the previous attempt, so a
+  // slow first response can never overwrite a fast second one.
+  const inFlight = useRef(new Map<string, AbortController>())
+
+  useEffect(() => {
+    const pending = inFlight.current
+    return () => {
+      for (const controller of pending.values()) controller.abort()
+      pending.clear()
+    }
+  }, [])
+
+  // `dispatch` and the refs are stable, so this is built exactly once.
+  const actions = useMemo<NotebookActions>(() => {
+    const abort = (id: string) => {
+      inFlight.current.get(id)?.abort()
+      inFlight.current.delete(id)
+    }
+
+    return {
       setLanguage: (language) =>
         dispatch({ type: 'session/setLanguage', language }),
 
@@ -62,14 +85,56 @@ export function useNotebook(initialLanguage: LanguageId): UseNotebookResult {
           cell: createCell(languageRef.current),
         }),
 
-      deleteCell: (id) => dispatch({ type: 'cell/delete', id }),
+      deleteCell: (id) => {
+        abort(id)
+        dispatch({ type: 'cell/delete', id })
+      },
       moveCell: (id, direction) =>
         dispatch({ type: 'cell/move', id, direction }),
       editCell: (id, code) => dispatch({ type: 'cell/edit', id, code }),
-      revertCell: (id) => dispatch({ type: 'cell/revert', id }),
-    }),
-    [],
-  )
+
+      // Reverting clears the output, so a run still in flight for the old code
+      // must not be allowed to land afterwards and repopulate it.
+      revertCell: (id) => {
+        abort(id)
+        dispatch({ type: 'cell/revert', id })
+      },
+
+      runCell: (id, code) => {
+        // Aborting the previous attempt is what stops a slow first response
+        // from landing after a fast second one and overwriting it.
+        abort(id)
+        const controller = new AbortController()
+        inFlight.current.set(id, controller)
+
+        dispatch({ type: 'cell/runStarted', id })
+
+        // `code` is the snapshot taken at click time: the student may keep
+        // typing while it runs, and the result describes what actually ran.
+        executeCell(code, languageRef.current, controller.signal)
+          .then(({ result, outcome }) => {
+            if (controller.signal.aborted) return
+            dispatch({ type: 'cell/runFinished', id, result, outcome })
+          })
+          .catch((err: unknown) => {
+            if (controller.signal.aborted) return
+            dispatch({
+              type: 'cell/runFailed',
+              id,
+              message:
+                err instanceof ExecutionError
+                  ? err.message
+                  : 'Something went wrong running this cell.',
+            })
+          })
+          .finally(() => {
+            if (inFlight.current.get(id) === controller) {
+              inFlight.current.delete(id)
+            }
+          })
+      },
+    }
+  }, [])
 
   return { notebook, actions, dispatch }
 }
