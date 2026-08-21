@@ -47,6 +47,26 @@ import { authOf } from './auth.js'
 
 const MINUTE = 60_000
 
+/**
+ * The join limiter's numbers, exported because THEY ARE AN INPUT TO THE
+ * JOIN-CODE LENGTH.
+ *
+ * How long a code resists brute force is a function of the keyspace and the
+ * rate an attacker is allowed to guess at. The keyspace is in
+ * `session/codes.ts`; the rate is right here. The two are one argument split
+ * across two files, and either can be edited without the other looking wrong.
+ *
+ * They are therefore exported as named values and consumed by the limiter
+ * below, so a change has exactly one place to happen —
+ * `test/join-code-strength.test.ts` recomputes the whole table from these and
+ * fails if the published figures or the policy floors stop holding.
+ *
+ * The WINDOW matters as much as the count: ten per minute and ten per second
+ * are the same `limit` and a sixtyfold difference in attack rate.
+ */
+export const JOIN_FAILURE_LIMIT = 10
+export const JOIN_LIMIT_WINDOW_MS = MINUTE
+
 /** One shape for every limiter, so a 429 is a 429 everywhere. */
 function limitResponse(message: string) {
   return { error: 'RATE_LIMITED', message }
@@ -88,12 +108,13 @@ export const createSessionRateLimit = rateLimit({
  * and approximately zero failures, while someone guessing codes generates
  * nothing but failures and is throttled within seconds.
  *
- * Ten failures per minute is also the number the join-code length is justified
- * against; see `session/codes.ts`. Changing it invalidates that arithmetic.
+ * The limit is also the number the join-code length is justified against; see
+ * `session/codes.ts`. Changing it here changes what eight characters are worth,
+ * which is why it comes from a named constant that a test recomputes against.
  */
 export const joinRateLimit = rateLimit({
-  windowMs: MINUTE,
-  limit: 10,
+  windowMs: JOIN_LIMIT_WINDOW_MS,
+  limit: JOIN_FAILURE_LIMIT,
   skipSuccessfulRequests: true,
   keyGenerator: ipKey,
   standardHeaders: 'draft-7',

@@ -1,7 +1,26 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 
+import { JOIN_FAILURE_LIMIT } from '../src/middleware/rateLimit.js'
+import { JOIN_CODE_ALPHABET, JOIN_CODE_LENGTH } from '../src/session/codes.js'
 import { api, resetIpRateLimits } from './helpers/session.js'
 import { listen, type TestServer } from './helpers/server.js'
+
+/**
+ * A well-formed join code that is not a real session's.
+ *
+ * Generated from the live alphabet and length rather than written out, so this
+ * still produces valid-shaped codes if either constant changes — a hardcoded
+ * literal would start failing schema validation and turn a rate-limit test into
+ * a 400-vs-404 test without saying so.
+ *
+ * `Z` is a real alphabet member, so these are shaped exactly like the traffic
+ * an enumerator produces: they pass validation and miss the lookup.
+ */
+function wrongCode(n: number): string {
+  const a = JOIN_CODE_ALPHABET
+  const suffix = a[Math.floor(n / a.length) % a.length]! + a[n % a.length]!
+  return 'Z'.repeat(JOIN_CODE_LENGTH - 2) + suffix
+}
 
 /**
  * The rate-limiting rework, and specifically the claim that motivated it.
@@ -158,22 +177,34 @@ describe('join attempts', () => {
     }
   })
 
-  test('failed joins are counted and cut off code guessing', async () => {
+  /**
+   * The behavioural half of the join-code strength argument.
+   *
+   * `join-code-strength.test.ts` proves the published resistance figures follow
+   * from `JOIN_FAILURE_LIMIT`; this proves the server actually enforces it. The
+   * loop is driven BY that constant rather than by a literal, so raising the
+   * limit cannot leave this test passing against a number nobody enforces any
+   * more — it would fail there, on the arithmetic, which is where a change to
+   * the attacker's budget should be argued.
+   */
+  test(`failed joins are cut off after ${JOIN_FAILURE_LIMIT} attempts`, async () => {
     await resetLimitersInAppGraph()
 
     const statuses: number[] = []
-    for (let i = 0; i < 11; i += 1) {
+    for (let i = 0; i <= JOIN_FAILURE_LIMIT; i += 1) {
       const result = await api(server.url, '/api/sessions/join', {
         method: 'POST',
-        // Well-formed and wrong: the shape passes validation and the lookup
-        // misses, which is exactly what an enumerator's traffic looks like.
-        body: { joinCode: `ZZZZZZZ${'ABCDEFGHJK'[i]!}`, displayName: 'M' },
+        body: { joinCode: wrongCode(i), displayName: 'M' },
       })
       statuses.push(result.status)
     }
 
-    expect(statuses.slice(0, 10).every((s) => s === 404)).toBe(true)
-    expect(statuses[10]).toBe(429)
+    // Every attempt up to the limit is a plain miss...
+    expect(statuses.slice(0, JOIN_FAILURE_LIMIT)).toEqual(
+      Array<number>(JOIN_FAILURE_LIMIT).fill(404),
+    )
+    // ...and the one past it is refused without a lookup happening at all.
+    expect(statuses[JOIN_FAILURE_LIMIT]).toBe(429)
   })
 
   /**
@@ -187,10 +218,10 @@ describe('join attempts', () => {
 
     const teacher = await createSession({ displayName: 'T', language: 'python' })
 
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < JOIN_FAILURE_LIMIT; i += 1) {
       await api(server.url, '/api/sessions/join', {
         method: 'POST',
-        body: { joinCode: `ZZZZZZZ${'ABCDEFGHJK'[i]!}`, displayName: 'M' },
+        body: { joinCode: wrongCode(i), displayName: 'M' },
       })
     }
 
