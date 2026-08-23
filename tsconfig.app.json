@@ -37,5 +37,9 @@
   //
   // The browser-driving tests stay in tsconfig.node.json — they import no `@/`
   // module and talk to the app over the DevTools protocol.
-  "include": ["src", "test/notebook-reducer.test.ts"]
+  "include": [
+    "src",
+    "test/notebook-reducer.test.ts",
+    "test/realtime-listeners.test.ts"
+  ]
 }

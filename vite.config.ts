@@ -4,7 +4,20 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  /**
+   * Development-only affordances, keyed on COMMAND rather than mode.
+   *
+   * `command` is `'serve'` for the dev server and `'build'` for a build, with
+   * no environment input at all. `import.meta.env.DEV` — the obvious choice —
+   * is derived from NODE_ENV, so a build run with NODE_ENV unset or set to
+   * `test` keeps it true and ships the dev block, while nothing in the source
+   * looks wrong. That is not hypothetical: it is how `no-dev-globals.test.ts`
+   * first failed, against a bundle that genuinely contained the handle.
+   */
+  define: {
+    __OPCODE_DEVTOOLS__: JSON.stringify(command === 'serve'),
+  },
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
@@ -24,4 +37,4 @@ export default defineConfig({
      */
     exclude: ['monaco-editor'],
   },
-})
+}))

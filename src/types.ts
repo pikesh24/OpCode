@@ -69,12 +69,23 @@ export interface ExecutionResult {
 /**
  * A single notebook cell.
  *
- * `originalCode` is the teacher's canonical text for this cell. `code` is what
- * this client currently shows. While they are equal the cell is still tracking
- * the teacher; once they diverge the cell is a PRIVATE FORK and (from phase 3)
- * must stop accepting teacher updates so the student's work is never
- * overwritten. Fork state is therefore derived, never stored — one less field
- * that can drift out of sync with reality.
+ * `originalCode` is the teacher's canonical text for this cell AS IT WAS WHEN
+ * THIS DOCUMENT WAS FORKED. `code` is what this client currently shows, and
+ * while the two are equal the cell has not been touched since the fork. Fork
+ * state is therefore derived, never stored — one less field that can drift out
+ * of sync with reality.
+ *
+ * NOTE, because an earlier version of this comment promised otherwise: a
+ * teacher's edit does NOT reach into a student's fork at all — not for
+ * untouched cells, not for anything. Phase 3b-i settled that by giving students
+ * a separate live view of the canonical notebook (`CanonicalPane`) rather than
+ * merging teacher edits into sixty private documents. So there is no rule about
+ * a diverged cell "refusing" teacher updates; there are no teacher updates to
+ * refuse, and a student keeps their divergence by construction rather than by a
+ * rule that has to be applied correctly for every action type.
+ *
+ * The consequence is that `originalCode` is a snapshot from join time and does
+ * not track the teacher afterwards, which is what `cell/revert` reverts to.
  */
 export interface Cell {
   id: string
@@ -88,6 +99,25 @@ export interface Cell {
   result?: ExecutionResult
   /** Set only for `failed`. Our own copy, never a message from the server. */
   errorMessage?: string
+  /**
+   * Text this browser had and the server replaced, kept so it can be offered
+   * back.
+   *
+   * The server is authoritative, so a resync overwrites local text — and until
+   * this field existed, that overwrite was unrecoverable: the reducer dropped
+   * it, and Monaco's `setValue` destroys the undo stack along with the content,
+   * so even Ctrl+Z could not reach it. A student who typed while their wifi was
+   * down lost the work with an amber banner as the only warning.
+   *
+   * BOUNDED BY CONSTRUCTION: one slot per cell, overwritten by the most recent
+   * rescue, and cleared as soon as the text is restored, dismissed, or
+   * superseded by an acknowledged edit. It is a rescue buffer, not history.
+   *
+   * Populated only from text this client can prove it failed to send (see
+   * `unsentEdits` in `useNotebook`), so a sibling tab's newer version replacing
+   * this tab's older one does not masquerade as lost work.
+   */
+  rescued?: string
 }
 
 /**

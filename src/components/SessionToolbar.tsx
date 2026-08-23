@@ -11,7 +11,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { RosterPanel } from '@/components/RosterPanel'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import type { RosterEntryLive } from '@/lib/realtime'
 import { LANGUAGES, LANGUAGE_ORDER, isLanguageId } from '@/lib/languages'
 import type { LanguageId } from '@/types'
 
@@ -26,6 +28,12 @@ interface SessionToolbarProps {
    * is not choosing to hide a value it was given.
    */
   joinCode?: string
+  /**
+   * Empty for a student, and not because this component filtered it: the
+   * SERVER sends the roster to the owner room alone, so a student's client has
+   * nothing to render.
+   */
+  roster: RosterEntryLive[]
   onLanguageChange: (language: LanguageId) => void
   onAddCell: () => void
   onLeave: () => void
@@ -37,6 +45,7 @@ export function SessionToolbar({
   role,
   displayName,
   joinCode,
+  roster,
   onLanguageChange,
   onAddCell,
   onLeave,
@@ -58,6 +67,7 @@ export function SessionToolbar({
         </div>
 
         {joinCode && <JoinCodeChip code={joinCode} />}
+        {isTeacher && roster.length > 0 && <RosterPanel participants={roster} />}
 
         <div className="flex-1" />
 
@@ -116,7 +126,14 @@ export function SessionToolbar({
 
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button variant="secondary" size="icon" onClick={onLeave}>
+            <Button
+              variant="secondary"
+              size="icon"
+              // An icon-only button needs a name. The tooltip provides one to a
+              // sighted mouse user and to nobody else.
+              aria-label={isTeacher ? 'End session for everyone' : 'Leave session'}
+              onClick={onLeave}
+            >
               <LogOutIcon />
             </Button>
           </TooltipTrigger>

@@ -189,6 +189,14 @@ export const NotebookCell = memo(function NotebookCell({
         </div>
       </header>
 
+      {cell.rescued !== undefined && (
+        <RescueBar
+          text={cell.rescued}
+          onRestore={() => actions.restoreRescued(cell.id, cell.rescued!)}
+          onDiscard={() => actions.discardRescued(cell.id)}
+        />
+      )}
+
       <CodeEditor
         cellId={cell.id}
         value={cell.code}
@@ -200,3 +208,59 @@ export const NotebookCell = memo(function NotebookCell({
     </article>
   )
 })
+
+/**
+ * The offer to put back text a resync overwrote.
+ *
+ * ── Why this is a bar and not a toast ──────────────────────────────────────
+ * It is attached to the cell it concerns and it does not disappear on its own.
+ * A toast for "we replaced your work" is a notification the student can miss by
+ * looking away, and the thing being announced is unrecoverable once dismissed.
+ * This stays until they answer it.
+ *
+ * ── Why the text is shown ──────────────────────────────────────────────────
+ * So the choice can be made without taking it. "Restore what you typed" with no
+ * preview asks someone to gamble their current cell contents on a description.
+ * Rendered as a React text node in a `<pre>`, never into Monaco — the same
+ * reason `CanonicalPane` does: this string came off the wire.
+ */
+function RescueBar({
+  text,
+  onRestore,
+  onDiscard,
+}: {
+  text: string
+  onRestore: () => void
+  onDiscard: () => void
+}) {
+  return (
+    <div
+      role="status"
+      className="border-b border-amber-500/25 bg-amber-500/5 px-3 py-2"
+    >
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-[11px] text-amber-300">
+          your unsaved text was replaced by the server
+        </span>
+        <div className="flex-1" />
+        <button
+          type="button"
+          onClick={onRestore}
+          className="rounded-sm border border-amber-400/40 px-2 py-0.5 font-mono text-[10px] text-amber-200 transition-colors hover:bg-amber-400/10"
+        >
+          restore
+        </button>
+        <button
+          type="button"
+          onClick={onDiscard}
+          className="rounded-sm px-2 py-0.5 font-mono text-[10px] text-ink-600 transition-colors hover:text-ink-400"
+        >
+          discard
+        </button>
+      </div>
+      <pre className="mt-1.5 max-h-24 overflow-auto font-mono text-[11px] whitespace-pre text-ink-400">
+        {text}
+      </pre>
+    </div>
+  )
+}

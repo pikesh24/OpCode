@@ -17,6 +17,15 @@ export interface ServerCell {
 
 export interface ServerNotebook {
   cells: ServerCell[]
+  /**
+   * The server's revision of this document. Mirrors `NotebookDoc.rev`.
+   *
+   * Present on every snapshot and on every change message, and it is what lets
+   * this client tell "I am behind" apart from "nothing has happened". Each
+   * document counts separately: a student's fork and the teacher's canonical
+   * notebook are unrelated sequences and must never be compared.
+   */
+  rev: number
 }
 
 export interface SessionView {

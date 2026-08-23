@@ -86,6 +86,13 @@ export function CodeEditor({
   const containerRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
 
+  /**
+   * True while this component is writing into the model itself, so the change
+   * it causes is not reported back up as a user edit. See the guard in
+   * `onDidChangeModelContent`.
+   */
+  const applyingRemote = useRef(false)
+
   // The create effect must not re-run when the value, the handler or the
   // language changes — rebuilding the editor on a keystroke would be absurd —
   // but it does need their latest values when it *does* run. Mirroring them
@@ -135,6 +142,29 @@ export function CodeEditor({
     }
     const sizeSub = instance.onDidContentSizeChange(measure)
     const changeSub = instance.onDidChangeModelContent(() => {
+      /**
+       * Ignore changes THIS COMPONENT made.
+       *
+       * `onDidChangeModelContent` does not distinguish a keystroke from a
+       * programmatic `setValue`, so without this guard the sync effect below
+       * feeds itself: a remote change arrives, the effect pushes it into the
+       * model, the model reports a change, and the component reports it back up
+       * as if the user had typed it — sending the server text the server just
+       * sent us.
+       *
+       * It self-limits after one round trip, because the echoed text matches
+       * and the effect's own `getValue() !== value` guard then declines to push
+       * again. So it never looked like a loop; it looked like every remote
+       * change costing one extra write. It was found by watching a second
+       * participant's socket, where ONE teacher edit arrived as two revisions
+       * carrying byte-identical text.
+       *
+       * The consequence worth naming is not the wasted write. It is two tabs:
+       * the second tab applies the first tab's edit and writes it straight back
+       * as its own, so a person typing in one tab can have their newer text
+       * overwritten by the other tab's echo of the older text.
+       */
+      if (applyingRemote.current) return
       onChangeRef.current(instance.getValue())
     })
     measure()
@@ -158,7 +188,16 @@ export function CodeEditor({
   useEffect(() => {
     const instance = editorRef.current
     if (instance !== null && instance.getValue() !== value) {
-      instance.setValue(value)
+      // Flagged across the call, not around a promise: Monaco emits the content
+      // change synchronously from inside `setValue`, so the guard is down again
+      // before any keystroke could be missed. `finally` so a throw cannot leave
+      // the editor permanently deaf to the user.
+      applyingRemote.current = true
+      try {
+        instance.setValue(value)
+      } finally {
+        applyingRemote.current = false
+      }
     }
   }, [value])
 

@@ -67,6 +67,57 @@ const MINUTE = 60_000
 export const JOIN_FAILURE_LIMIT = 10
 export const JOIN_LIMIT_WINDOW_MS = MINUTE
 
+/**
+ * The action budgets, exported because THEY ARE NOW ENFORCED BY TWO TRANSPORTS.
+ *
+ * Same reasoning as `JOIN_FAILURE_LIMIT` above, arrived at from the other
+ * direction. Phase 3b adds a socket path into `applyAction`, and
+ * `express-rate-limit` is Express middleware — a socket emit never touches it.
+ * Left alone, the new transport would be a BYPASS of an existing control:
+ * everything below would keep reading correctly while a student who used
+ * sockets had no action budget at all.
+ *
+ * So `realtime/limits.ts` enforces the same numbers, and they are named here
+ * rather than typed out twice. Two copies of a limit is the same class of bug
+ * as two copies of an authorization fact — it does not fail, it drifts, and the
+ * drift is invisible until someone compares the two files.
+ * `socket-limits.test.ts` asserts both transports refuse at the same threshold.
+ */
+export const ACTION_LIMIT_WINDOW_MS = MINUTE
+export const ACTION_LIMIT_PER_PARTICIPANT = 240
+export const ACTION_LIMIT_PER_SESSION = 3_000
+
+/**
+ * The resync budget, which HTTP does not need and sockets do.
+ *
+ * A resync answers with a WHOLE DOCUMENT — bounded by `MAX_CELLS_PER_DOC` times
+ * `MAX_CELL_CODE_LENGTH`, so up to several megabytes — in response to an empty
+ * message. That ratio is an amplification the socket transport introduces and
+ * the HTTP transport did not have, because on HTTP the equivalent read is a
+ * request the per-IP limiter already counts.
+ *
+ * ── Why sixty, and why it was twelve ───────────────────────────────────────
+ * Twelve was chosen on the reasoning that "a client resyncing twelve times a
+ * minute is reconnecting in a loop, and throttling it is the correct response".
+ * That reasoning was wrong in a way worth recording, because it inverts the
+ * purpose of the control.
+ *
+ * A resync is how a client RECOVERS. Throttling one is not like throttling a
+ * write: it does not slow an abusive client down, it strands an honest one with
+ * a stale document and no way back. Twenty reconnections — an ordinary flapping
+ * wifi — used to cost two resyncs each and blew straight through the ceiling.
+ * Worse, the client answered each refusal with another resync, turning the
+ * limit into an unbounded flood: measured at roughly eight thousand messages a
+ * second from a single tab.
+ *
+ * So the limit moved in two directions at once. A reconnection now costs ONE
+ * resync rather than two (see `sessionSnapshot`), and the ceiling is sixty —
+ * comfortably above what any honest client reaches, while still bounding the
+ * amplification, which is the thing this number actually exists for: an empty
+ * message answered with a whole document.
+ */
+export const RESYNC_LIMIT_PER_PARTICIPANT = 60
+
 /** One shape for every limiter, so a 429 is a 429 everywhere. */
 function limitResponse(message: string) {
   return { error: 'RATE_LIMITED', message }
@@ -146,8 +197,8 @@ function sessionKey(_req: Request, res: Response): string {
  * pace a person.
  */
 export const actionRateLimit = rateLimit({
-  windowMs: MINUTE,
-  limit: 240,
+  windowMs: ACTION_LIMIT_WINDOW_MS,
+  limit: ACTION_LIMIT_PER_PARTICIPANT,
   keyGenerator: participantKey,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
@@ -155,8 +206,8 @@ export const actionRateLimit = rateLimit({
 })
 
 export const sessionActionRateLimit = rateLimit({
-  windowMs: MINUTE,
-  limit: 3_000,
+  windowMs: ACTION_LIMIT_WINDOW_MS,
+  limit: ACTION_LIMIT_PER_SESSION,
   keyGenerator: sessionKey,
   standardHeaders: 'draft-7',
   legacyHeaders: false,

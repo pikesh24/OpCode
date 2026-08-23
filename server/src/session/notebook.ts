@@ -18,6 +18,11 @@
  * Zod schema in `schema.ts` is the actual contract between them.
  */
 
+/** A brand-new empty document. The only place a starting `rev` is written. */
+export function emptyDoc(): NotebookDoc {
+  return { cells: [], rev: 0 }
+}
+
 /** A cell as the server stores it. Code and identity, nothing else. */
 export interface Cell {
   id: string
@@ -33,6 +38,26 @@ export interface Cell {
 
 export interface NotebookDoc {
   cells: Cell[]
+  /**
+   * Monotonic revision, incremented by every successful mutation.
+   *
+   * This is what lets a client detect that it is BEHIND rather than merely
+   * different. A socket delivers `rev` alongside each change; a client that
+   * receives `localRev + 1` patches, and one that receives anything higher
+   * knows it missed something and asks for a full snapshot instead of guessing.
+   * Without it a dropped message is silent — the document simply diverges and
+   * nothing ever notices.
+   *
+   * EVERY DOCUMENT COUNTS SEPARATELY. A fork starts at 0 and advances on its
+   * own edits; the canonical notebook advances on the teacher's. The two
+   * sequences are unrelated and must never be compared with each other, which
+   * is why this lives on the document rather than on the session.
+   *
+   * Assigned inside the per-session write lock (see `service.ts`) from the
+   * document re-read there, so two concurrent writes cannot mint the same
+   * number.
+   */
+  rev: number
 }
 
 /**
@@ -95,6 +120,25 @@ export type DocResult =
  * authorization bug hides.
  */
 export function applyDocAction(doc: NotebookDoc, action: DocAction): DocResult {
+  const result = reduce(doc, action)
+  if (!result.ok) return result
+
+  /**
+   * THE ONE PLACE `rev` ADVANCES.
+   *
+   * Deliberately here rather than at each of the six `return { ok: true }`
+   * sites inside `reduce`. A per-branch increment is a rule someone has to
+   * remember, and the next action added to this file would be one `rev + 1`
+   * away from silently never advancing — which does not break anything
+   * visibly, it just makes every client's gap detection stop working while the
+   * document keeps changing underneath them. Bumping around the whole reducer
+   * makes forgetting unrepresentable.
+   */
+  return { ok: true, doc: { ...result.doc, rev: doc.rev + 1 } }
+}
+
+/** The pure reduction. Knows nothing about revisions. */
+function reduce(doc: NotebookDoc, action: DocAction): DocResult {
   switch (action.type) {
     case 'cell/insert': {
       if (doc.cells.length >= MAX_CELLS_PER_DOC) {
@@ -212,5 +256,10 @@ export function forkDoc(source: NotebookDoc): NotebookDoc {
       code: cell.code,
       originalCode: cell.code,
     })),
+    // Its OWN sequence, from zero — not inherited from the source. A fork and
+    // the canonical notebook are different documents whose revisions advance on
+    // different events, and a fork that started at the teacher's number would
+    // invite exactly the comparison that must never be made.
+    rev: 0,
   }
 }

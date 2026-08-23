@@ -27,5 +27,7 @@
   // Typechecked by tsconfig.app.json instead — it imports application modules
   // through the `@/*` alias and must be held to the same `strict` settings as
   // the code it tests. See the note there.
-  "exclude": ["test/notebook-reducer.test.ts"]
+  // Tests that import the app through the `@` alias belong to the app
+  // project, which is where that alias is declared.
+  "exclude": ["test/notebook-reducer.test.ts", "test/realtime-listeners.test.ts"]
 }

@@ -2,10 +2,21 @@ import { createServer } from 'node:http'
 
 import { createApp } from './app.js'
 import { config } from './config.js'
+import { attachRealtime } from './realtime/index.js'
 import { startSessionSweeper } from './session/service.js'
 
-// Phase 3b attaches Socket.IO to this http.Server.
 const httpServer = createServer(createApp())
+
+/**
+ * Socket.IO, sharing the port with the HTTP API.
+ *
+ * Attached to the same `http.Server` rather than given one of its own, which is
+ * why `createApp` deliberately never called `listen()`. One port means one CORS
+ * origin, one TLS certificate and one thing to expose; it also means a client
+ * that can reach the API can reach the socket, so there is no deployment in
+ * which the two transports disagree about being available.
+ */
+attachRealtime(httpServer)
 
 // Reclaims memory from sessions nobody came back to. Expiry itself is enforced
 // on every read (see `getLiveSession`), so this is housekeeping rather than the

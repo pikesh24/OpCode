@@ -19,7 +19,7 @@ const make = (id: string, over: Partial<Session> = {}): Session => ({
   joinCode: `CODE${id.toUpperCase().padEnd(4, 'X').slice(0, 4)}`,
   language: 'python',
   ownerId: `${id}-owner`,
-  notebook: { cells: [] },
+  notebook: { cells: [], rev: 0 },
   participants: {},
   workspaces: {},
   createdAt: NOW,
@@ -164,7 +164,10 @@ describe('MemorySessionStore', () => {
   describe('nested state is copied, not shared', () => {
     const withContent = (id: string) =>
       make(id, {
-        notebook: { cells: [{ id: 'c1', code: 'canonical', originalCode: 'canonical' }] },
+        notebook: {
+          cells: [{ id: 'c1', code: 'canonical', originalCode: 'canonical' }],
+          rev: 1,
+        },
         participants: {
           p1: {
             id: 'p1',
@@ -176,7 +179,10 @@ describe('MemorySessionStore', () => {
           },
         },
         workspaces: {
-          p1: { cells: [{ id: 'c1', code: 'alice', originalCode: 'canonical' }] },
+          p1: {
+            cells: [{ id: 'c1', code: 'alice', originalCode: 'canonical' }],
+            rev: 1,
+          },
         },
       })
 

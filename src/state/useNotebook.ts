@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, type Dispatch } from 'react'
 
 import { ExecutionError, executeCell } from '@/lib/api'
-import { SessionError, sendAction, type ServerAction, type ServerNotebook } from '@/lib/session-api'
+import type { RealtimeClient } from '@/lib/realtime'
+import type { ServerAction, ServerNotebook } from '@/lib/session-api'
 import type { Cell, LanguageId, NotebookState } from '@/types'
-import { createCell, notebookReducer, type NotebookAction } from './notebook'
+import {
+  createCell,
+  fromServerAction,
+  notebookReducer,
+  reconcile,
+  type NotebookAction,
+} from './notebook'
 
 /**
  * The only interface components have to notebook state.
@@ -28,13 +35,31 @@ export interface NotebookActions {
    * stay referentially stable — see the note above.
    */
   runCell: (id: string, code: string) => void
+  /**
+   * Puts back text a resync overwrote, as an ordinary edit.
+   *
+   * Takes the code for the same reason `runCell` does — reading it from state
+   * here would make this object depend on the notebook and rebuild it on every
+   * keystroke, defeating the memoisation every cell relies on.
+   */
+  restoreRescued: (id: string, code: string) => void
+  /** Dismisses the offer without restoring. */
+  discardRescued: (id: string) => void
 }
 
 export interface UseNotebookResult {
   notebook: NotebookState
   actions: NotebookActions
-  /** Escape hatch for phase 3b: remote socket events dispatch straight in. */
   dispatch: Dispatch<NotebookAction>
+  /**
+   * True while edits are being made that the server is not receiving.
+   *
+   * Surfaced rather than swallowed. Nothing is queued for later — see `sync` —
+   * so an edit made now is an edit that will be gone after the next snapshot,
+   * and the user is entitled to know that while it is happening rather than
+   * afterwards.
+   */
+  unsaved: boolean
 }
 
 export interface NotebookSession {
@@ -67,6 +92,7 @@ export function useNotebook(
   language: LanguageId,
   /** Called when the server says this session no longer exists. */
   onSessionLost: (message: string) => void,
+  realtime: RealtimeClient,
 ): UseNotebookResult {
   const [notebook, dispatch] = useReducer(
     notebookReducer,
@@ -98,6 +124,61 @@ export function useNotebook(
     lostRef.current = onSessionLost
   }, [onSessionLost])
 
+  const realtimeRef = useRef(realtime)
+  useEffect(() => {
+    realtimeRef.current = realtime
+  }, [realtime])
+
+  /**
+   * The revision this client has applied.
+   *
+   * A ref, not state: it is read inside socket handlers, and a value captured
+   * from a render closure would be the revision as of that render — precisely
+   * the stale number that would make gap detection report gaps that are not
+   * there and miss the ones that are.
+   */
+  const revRef = useRef(initial.rev)
+
+  /**
+   * Action ids this client has emitted and not yet seen come back.
+   *
+   * THIS IS THE TWO-TAB MECHANISM'S CLIENT HALF. Every connection a participant
+   * holds receives every change to that participant's document, so this tab
+   * gets its own edits back as well as its sibling's. An id in this set means
+   * "I already applied this optimistically" and the echo is an acknowledgement;
+   * an id not in it came from somewhere else and is applied like any other
+   * remote change. The server never reads the value — it only carries it.
+   */
+  const pending = useRef(new Set<string>())
+
+  const [unsaved, setUnsaved] = useReducer(
+    (_: boolean, next: boolean) => next,
+    false,
+  )
+
+  /**
+   * Text this client tried to send and could not, keyed by cell.
+   *
+   * The evidence behind the rescue buffer. A resync replaces local text with
+   * the server's, and until this existed that overwrite was unrecoverable —
+   * gone from the reducer, and gone from Monaco, whose `setValue` destroys the
+   * undo stack along with the content.
+   *
+   * It records only FAILED SENDS, which is what keeps the feature honest. Local
+   * text simply differing from the server's is not evidence of loss: the
+   * commonest cause is this participant's other tab having edited the cell, and
+   * offering to restore the stale copy would invite them to undo their own
+   * deliberate work. A failed emit is unambiguous.
+   *
+   * Scoped to `cell/edit`, because that is the only action carrying text a
+   * person typed. A lost insert or move is a lost structural change, and
+   * "restore this text" is not the right offer for it.
+   *
+   * Bounded: one entry per cell, dropped the moment that cell's text is
+   * successfully sent or acknowledged.
+   */
+  const unsentEdits = useRef(new Map<string, string>())
+
   /**
    * Sends one action to the server.
    *
@@ -115,14 +196,37 @@ export function useNotebook(
    * have to be unpicked.
    */
   const sync = useCallback((action: ServerAction) => {
-    const { sessionId, token } = sessionRef.current
-    void sendAction(sessionId, token, action).catch((err: unknown) => {
-      if (err instanceof SessionError && err.message.includes('ended')) {
-        lostRef.current('This session has ended.')
-        return
-      }
-      console.warn('[notebook] change was not saved:', err)
-    })
+    const client = realtimeRef.current
+    const actionId = crypto.randomUUID()
+
+    // Remembered BEFORE the emit: the echo can in principle be delivered
+    // before this line runs otherwise, and an echo that arrives before its own
+    // id is recorded would be applied a second time.
+    pending.current.add(actionId)
+
+    if (client?.emitAction(actionId, action)) {
+      // In flight. Whatever this cell was carrying is no longer unsent — the
+      // ack, or the next snapshot, is now the authority on it.
+      if (action.type === 'cell/edit') unsentEdits.current.delete(action.id)
+      setUnsaved(false)
+      return
+    }
+
+    /**
+     * Nowhere to send it.
+     *
+     * Deliberately NOT queued. A queued action replayed on reconnect is applied
+     * to a document that has moved underneath it — the cell it names may be
+     * gone, the id it mints may now be taken — so the replay produces
+     * rejections for edits the user made minutes ago and has stopped thinking
+     * about. The next snapshot is authoritative and this change will not be in
+     * it, which is a loss; saying so while it is happening is the honest
+     * version, and it is what `unsaved` drives.
+     */
+    pending.current.delete(actionId)
+    // Kept so the resync that is about to overwrite it can hand it back.
+    if (action.type === 'cell/edit') unsentEdits.current.set(action.id, action.code)
+    setUnsaved(true)
   }, [])
 
   /**
@@ -184,6 +288,138 @@ export function useNotebook(
       edits.clear()
     }
   }, [])
+
+  /**
+   * Everything arriving from the server, subscribed in ONE effect with ONE
+   * cleanup.
+   *
+   * One effect rather than several because the failure this arrangement is
+   * guarding against is a subscription whose cleanup was forgotten, and the way
+   * that happens is a fifth `useEffect` added later by someone who copied four
+   * that were fine. A single list makes an unsubscribed handler a visibly
+   * missing line rather than a missing function.
+   */
+  useEffect(() => {
+    const unsubscribers = [
+      realtime.on('session:snapshot', (payload) => {
+        revRef.current = payload.notebook.rev
+        // Anything still pending was emitted into a connection that is gone.
+        // The snapshot is the truth about whether it landed.
+        pending.current.clear()
+
+        /**
+         * The ledger is handed over at the moment of the overwrite, which is
+         * the only moment both versions exist. After this dispatch the server's
+         * text is on screen and the student's is in `cell.rescued`, offered
+         * back rather than silently discarded.
+         *
+         * Emptied immediately: the reducer now owns those strings, and leaving
+         * a second copy here would let a later, unrelated resync re-offer text
+         * the student already answered.
+         */
+        const rescue = Object.fromEntries(unsentEdits.current)
+        unsentEdits.current.clear()
+
+        dispatch({
+          type: 'notebook/replace',
+          cells: payload.notebook.cells,
+          language: payload.language,
+          rescue,
+        })
+        setUnsaved(false)
+      }),
+
+      realtime.on('notebook:changed', (payload) => {
+        // Mine, or a sibling tab's? The set answers it, and the answer decides
+        // only whether to APPLY — never whether it was allowed.
+        const mine =
+          payload.actionId !== null && pending.current.delete(payload.actionId)
+
+        switch (reconcile(revRef.current, payload.rev)) {
+          case 'resync':
+            // A gap, even on one of my own echoes: a sibling tab changed
+            // something I never saw. Patching from here would build a document
+            // the server has never had.
+            realtime.resync()
+            return
+          case 'drop':
+            return
+          case 'apply':
+            revRef.current = payload.rev
+            // Acknowledged: the server has this cell's text, so there is
+            // nothing left to rescue for it.
+            if (payload.action.type === 'cell/edit') {
+              unsentEdits.current.delete(payload.action.id)
+            }
+            // My own change is already on screen — this echo is the
+            // acknowledgement, not a second instruction.
+            if (!mine) dispatch(fromServerAction(payload.action))
+        }
+      }),
+
+      realtime.on('session:language', (payload) => {
+        dispatch({ type: 'session/setLanguage', language: payload.language })
+      }),
+
+      realtime.on('session:ended', () => {
+        lostRef.current('This session has ended.')
+      }),
+
+      realtime.on('action:rejected', (payload) => {
+        if (payload.actionId) pending.current.delete(payload.actionId)
+
+        if (payload.reason === 'SESSION_GONE') {
+          lostRef.current('This session has ended.')
+          return
+        }
+
+        /**
+         * A REFUSAL FOR BEING TOO BUSY MUST NEVER BE ANSWERED WITH MORE TRAFFIC.
+         *
+         * Without this branch the handler below turns one throttled message
+         * into an unbounded flood: the resync is refused as RATE_LIMITED, the
+         * refusal lands here, this asks for another resync, that is refused
+         * too, and the loop runs at whatever rate the network allows. Entirely
+         * silent — no exception, nothing logged, and the only symptom is a
+         * client that has stopped updating.
+         *
+         * Found by the churn test: twenty reconnections spend two resyncs each
+         * against a twelve-per-minute budget, so an ordinary flapping laptop
+         * reaches the ceiling and then hammers the server it was throttled to
+         * protect.
+         *
+         * Doing nothing is correct. The client is stale, and the next
+         * reconnection or the next detected revision gap will resync it —
+         * both of which are events, not retries.
+         */
+        if (payload.reason === 'RATE_LIMITED') return
+
+        /**
+         * The server refused something this client already applied locally, so
+         * the two now disagree. Resyncing is the only honest response —
+         * anything cleverer would be this client deciding what the document
+         * ought to look like, which is the server's job.
+         */
+        realtime.resync()
+      }),
+
+      realtime.onStatus((status) => {
+        /**
+         * Connecting no longer resyncs HERE.
+         *
+         * `useRealtime` owns the connection and asks once on its behalf. Both
+         * this hook and the canonical pane asking on every connect is what made
+         * one reconnection cost two units of the resync budget.
+         */
+        if (status === 'connected') setUnsaved(false)
+        if (status === 'refused') lostRef.current('This session has ended.')
+      }),
+    ]
+
+    return () => {
+      for (const unsubscribe of unsubscribers) unsubscribe()
+    }
+  }, [realtime])
 
   // `dispatch`, the refs and the callbacks are all stable, so this is built once.
   const actions = useMemo<NotebookActions>(() => {
@@ -247,6 +483,21 @@ export function useNotebook(
         sync({ type: 'cell/revert', id })
       },
 
+      /**
+       * The student says "keep what I typed". That makes it their edit, so it
+       * goes through the ordinary write path — same action, same authorization,
+       * same chokepoint. Nothing about recovering lost text is privileged.
+       */
+      restoreRescued: (id, code) => {
+        abort(id)
+        dispatch({ type: 'cell/restoreRescued', id })
+        sync({ type: 'cell/edit', id, code })
+      },
+
+      discardRescued: (id) => {
+        dispatch({ type: 'cell/discardRescued', id })
+      },
+
       runCell: (id, code) => {
         // The code about to run must be what the server has, or a student would
         // see results for text the server never received.
@@ -288,5 +539,5 @@ export function useNotebook(
     }
   }, [sync, queueEdit, flushEdit])
 
-  return { notebook, actions, dispatch }
+  return { notebook, actions, dispatch, unsaved }
 }

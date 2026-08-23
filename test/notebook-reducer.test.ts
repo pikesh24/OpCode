@@ -4,7 +4,9 @@ import { LANGUAGES } from '@/lib/languages'
 import {
   createCell,
   createInitialNotebook,
+  fromServerAction,
   notebookReducer,
+  reconcile,
   type NotebookAction,
 } from '@/state/notebook'
 import { isForked, type Cell, type ExecutionResult, type NotebookState } from '@/types'
@@ -495,5 +497,331 @@ describe('properties that phase 3b depends on', () => {
     for (const action of actions) notebookReducer(state, action)
 
     expect(state).toEqual(snapshot)
+  })
+})
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Phase 3b-i — the pieces that decide what happens to a message from the wire
+ * ────────────────────────────────────────────────────────────────────────── */
+
+describe('reconcile', () => {
+  /**
+   * The whole of gap detection, as two numbers.
+   *
+   * Extracted as a pure function precisely so it can be tested exhaustively at
+   * its boundaries: producing a genuine out-of-order delivery against a real
+   * socket is difficult on purpose, and a property this important should not
+   * only be exercised by luck.
+   */
+  test('the expected next revision is applied', () => {
+    expect(reconcile(4, 5)).toBe('apply')
+    expect(reconcile(0, 1)).toBe('apply')
+  })
+
+  test('a revision already seen is dropped', () => {
+    // Redelivery after a reconnect is harmless because of this branch.
+    expect(reconcile(5, 5)).toBe('drop')
+    expect(reconcile(5, 4)).toBe('drop')
+    expect(reconcile(5, 0)).toBe('drop')
+  })
+
+  test('a gap asks for a resync rather than patching', () => {
+    // Applying a change on top of an unknown base produces a document that
+    // looks plausible and is quietly wrong. A visible refetch is better.
+    expect(reconcile(5, 7)).toBe('resync')
+    expect(reconcile(5, 100)).toBe('resync')
+  })
+
+  test('a client that has applied nothing resyncs on anything but the first', () => {
+    expect(reconcile(-1, 0)).toBe('apply')
+    expect(reconcile(-1, 3)).toBe('resync')
+  })
+})
+
+describe('notebook/replace', () => {
+  const state: NotebookState = {
+    language: 'python',
+    cells: [
+      {
+        id: 'a',
+        code: 'print(1)',
+        originalCode: 'print(1)',
+        status: 'done',
+        result: { stdout: '1\n' } as unknown as ExecutionResult,
+      },
+      { id: 'b', code: 'print(2)', originalCode: 'print(2)', status: 'idle' },
+    ],
+  }
+
+  /**
+   * A snapshot carries CODE ONLY — the server has never stored run state,
+   * because it is this browser's view of this browser's execution. So a naive
+   * replace would blank every result on screen the moment a wifi blip caused a
+   * reconnect.
+   */
+  test('run state survives for a cell whose code is unchanged', () => {
+    const next = notebookReducer(state, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: [
+        { id: 'a', code: 'print(1)', originalCode: 'print(1)' },
+        { id: 'b', code: 'print(2)', originalCode: 'print(2)' },
+      ],
+    })
+
+    expect(next.cells[0].status).toBe('done')
+    expect(next.cells[0].result).toBeDefined()
+  })
+
+  /**
+   * And the other half, which matters just as much: output shown against code
+   * that has since changed is worse than no output, because it looks current.
+   */
+  test('run state is discarded when the code moved underneath it', () => {
+    const next = notebookReducer(state, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: [
+        { id: 'a', code: 'print(999)', originalCode: 'print(1)' },
+        { id: 'b', code: 'print(2)', originalCode: 'print(2)' },
+      ],
+    })
+
+    expect(next.cells[0].code).toBe('print(999)')
+    expect(next.cells[0].status).toBe('idle')
+    expect(next.cells[0].result).toBeUndefined()
+  })
+
+  test('cells the server no longer has are gone', () => {
+    const next = notebookReducer(state, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: [{ id: 'b', code: 'print(2)', originalCode: 'print(2)' }],
+    })
+
+    expect(next.cells.map((c) => c.id)).toEqual(['b'])
+  })
+
+  test('order comes from the server, not from what was here', () => {
+    const next = notebookReducer(state, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: [
+        { id: 'b', code: 'print(2)', originalCode: 'print(2)' },
+        { id: 'a', code: 'print(1)', originalCode: 'print(1)' },
+      ],
+    })
+
+    expect(next.cells.map((c) => c.id)).toEqual(['b', 'a'])
+  })
+
+  test('originalCode always comes from the server', () => {
+    // "Has this student diverged" stays the server's answer, never a local one.
+    const next = notebookReducer(state, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: [{ id: 'a', code: 'print(1)', originalCode: 'THE TEACHER MOVED ON' }],
+    })
+
+    expect(next.cells[0].originalCode).toBe('THE TEACHER MOVED ON')
+    expect(isForked(next.cells[0])).toBe(true)
+  })
+
+  test('the language comes with the snapshot', () => {
+    const next = notebookReducer(state, {
+      type: 'notebook/replace',
+      language: 'java',
+      cells: [],
+    })
+
+    expect(next.language).toBe('java')
+  })
+})
+
+describe('fromServerAction', () => {
+  /**
+   * The one place the two action vocabularies differ: the server's insert
+   * carries `{ id, code }` and the client's carries a whole `Cell`.
+   */
+  test('an inserted cell arrives idle and unforked', () => {
+    const action = fromServerAction({
+      type: 'cell/insert',
+      cell: { id: 'new', code: 'x = 1' },
+      afterId: null,
+    })
+
+    expect(action).toEqual({
+      type: 'cell/insert',
+      afterId: null,
+      cell: { id: 'new', code: 'x = 1', originalCode: 'x = 1', status: 'idle' },
+    })
+  })
+
+  test('every other action passes through untouched', () => {
+    const edit = { type: 'cell/edit', id: 'a', code: 'y' } as const
+    expect(fromServerAction(edit)).toBe(edit)
+
+    const move = { type: 'cell/move', id: 'a', direction: 'up' } as const
+    expect(fromServerAction(move)).toBe(move)
+  })
+})
+
+describe('the rescue buffer', () => {
+  const withLocalEdit: NotebookState = {
+    language: 'python',
+    cells: [
+      {
+        id: 'a',
+        code: 'TYPED WHILE OFFLINE',
+        originalCode: 'server text',
+        status: 'idle',
+      },
+    ],
+  }
+
+  const serverSays = [{ id: 'a', code: 'server text', originalCode: 'server text' }]
+
+  /**
+   * The case the buffer exists for: text the client could not send, about to be
+   * overwritten by the server's version.
+   */
+  test('text the caller could not send is kept', () => {
+    const next = notebookReducer(withLocalEdit, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: serverSays,
+      rescue: { a: 'TYPED WHILE OFFLINE' },
+    })
+
+    expect(next.cells[0].code).toBe('server text')
+    expect(next.cells[0].rescued).toBe('TYPED WHILE OFFLINE')
+  })
+
+  /**
+   * THE FALSE-POSITIVE GUARD, and the reason `rescue` is supplied rather than
+   * inferred from the local/server difference.
+   *
+   * Local text differing from the server's does not mean lost work. The
+   * commonest cause is this participant's OTHER TAB having edited the cell — in
+   * which case the local copy is merely stale, and offering to restore it would
+   * invite the student to undo something they deliberately did elsewhere a
+   * moment ago.
+   */
+  test('a difference with no failed send is not rescued', () => {
+    const next = notebookReducer(withLocalEdit, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: serverSays,
+      // No rescue map: nothing failed to send, the local copy is just stale.
+      })
+
+    expect(next.cells[0].code).toBe('server text')
+    expect(next.cells[0].rescued).toBeUndefined()
+  })
+
+  test('salvage identical to the server text is not offered', () => {
+    // The send failed but the server already had this text — there is nothing
+    // to restore, and an offer would be pure noise.
+    const next = notebookReducer(withLocalEdit, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: serverSays,
+      rescue: { a: 'server text' },
+    })
+
+    expect(next.cells[0].rescued).toBeUndefined()
+  })
+
+  test('an unanswered rescue survives a later unrelated resync', () => {
+    const first = notebookReducer(withLocalEdit, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: serverSays,
+      rescue: { a: 'TYPED WHILE OFFLINE' },
+    })
+
+    const second = notebookReducer(first, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: [{ id: 'a', code: 'teacher moved on', originalCode: 'teacher moved on' }],
+    })
+
+    // Still offered. A second resync must not quietly throw away work the
+    // student has not answered for yet.
+    expect(second.cells[0].rescued).toBe('TYPED WHILE OFFLINE')
+  })
+
+  test('a newer salvage replaces an older one', () => {
+    const first = notebookReducer(withLocalEdit, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: serverSays,
+      rescue: { a: 'FIRST' },
+    })
+    const second = notebookReducer(first, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: [{ id: 'a', code: 'server text 2', originalCode: 'server text 2' }],
+      rescue: { a: 'SECOND' },
+    })
+
+    // One slot per cell — most recent wins. It is a rescue buffer, not history.
+    expect(second.cells[0].rescued).toBe('SECOND')
+  })
+
+  test('restoring puts the text back and clears the offer', () => {
+    const replaced = notebookReducer(withLocalEdit, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: serverSays,
+      rescue: { a: 'TYPED WHILE OFFLINE' },
+    })
+
+    const restored = notebookReducer(replaced, { type: 'cell/restoreRescued', id: 'a' })
+
+    expect(restored.cells[0].code).toBe('TYPED WHILE OFFLINE')
+    expect(restored.cells[0].rescued).toBeUndefined()
+    expect(restored.cells[0].status).toBe('idle')
+  })
+
+  test('restoring a cell with nothing rescued is a no-op', () => {
+    const state = notebookReducer(withLocalEdit, {
+      type: 'cell/restoreRescued',
+      id: 'a',
+    })
+    expect(state.cells[0].code).toBe('TYPED WHILE OFFLINE')
+  })
+
+  test('discarding clears the offer and leaves the server text', () => {
+    const replaced = notebookReducer(withLocalEdit, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: serverSays,
+      rescue: { a: 'TYPED WHILE OFFLINE' },
+    })
+
+    const discarded = notebookReducer(replaced, { type: 'cell/discardRescued', id: 'a' })
+
+    expect(discarded.cells[0].rescued).toBeUndefined()
+    expect(discarded.cells[0].code).toBe('server text')
+  })
+
+  test('a cell the server dropped takes its rescue with it', () => {
+    const replaced = notebookReducer(withLocalEdit, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: serverSays,
+      rescue: { a: 'TYPED WHILE OFFLINE' },
+    })
+
+    const gone = notebookReducer(replaced, {
+      type: 'notebook/replace',
+      language: 'python',
+      cells: [],
+    })
+
+    // Bounded by construction: rescues live on cells, so they cannot outlive
+    // the document they belong to.
+    expect(gone.cells).toHaveLength(0)
   })
 })

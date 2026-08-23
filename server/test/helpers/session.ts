@@ -64,8 +64,10 @@ export interface Classroom {
   sharedCellIds: string[]
 }
 
-export async function makeClassroom(): Promise<Classroom> {
-  const server = await listen(createApp())
+export async function makeClassroom(
+  options: { realtime?: boolean } = {},
+): Promise<Classroom> {
+  const server = await listen(createApp(), options)
 
   const created = await createSession({
     displayName: 'Teacher',

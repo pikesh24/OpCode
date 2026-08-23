@@ -1,15 +1,19 @@
 import { useCallback } from 'react'
 import { PlusIcon } from 'lucide-react'
 
+import { CanonicalPane } from '@/components/CanonicalPane'
 import { NotebookCell } from '@/components/NotebookCell'
 import { SessionGate } from '@/components/SessionGate'
 import { SessionToolbar } from '@/components/SessionToolbar'
 import { Button } from '@/components/ui/button'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { LANGUAGES } from '@/lib/languages'
+import { useCanonical } from '@/state/useCanonical'
+import { useNotebook } from '@/state/useNotebook'
+import { useRealtime } from '@/state/useRealtime'
+import { useRoster } from '@/state/useRoster'
 import type { ActiveSession, SessionActions } from '@/state/useSession'
 import { useSession } from '@/state/useSession'
-import { useNotebook } from '@/state/useNotebook'
 
 /**
  * Routes between the door and the room.
@@ -74,15 +78,34 @@ function Notebook({
     [sessionActions],
   )
 
-  const { notebook, actions } = useNotebook(
+  /**
+   * One socket for this session, owned above everything that subscribes to it.
+   *
+   * The notebook, the canonical pane and the roster are three consumers of one
+   * connection. Giving each its own would mean three handshakes, three
+   * reconnection storms after a wifi blip, and three chances for a participant
+   * to be resolved slightly differently.
+   */
+  const { client, status, stale } = useRealtime({
+    sessionId: session.sessionId,
+    token,
+  })
+
+  const { notebook, actions, unsaved } = useNotebook(
     { sessionId: session.sessionId, token },
     initial,
     session.language,
     onSessionLost,
+    client,
   )
+
+  const isTeacher = session.role === 'teacher'
+  const roster = useRoster(client, isTeacher)
+  const canonical = useCanonical(client, session.language)
+
   const { cells, language } = notebook
   const meta = LANGUAGES[language]
-  const isTeacher = session.role === 'teacher'
+  const connected = status === 'connected'
 
   return (
     <div className="min-h-dvh">
@@ -94,12 +117,19 @@ function Notebook({
         // Undefined for a student — the SERVER withholds it, this is not the
         // client choosing to hide something it was given.
         joinCode={session.joinCode}
+        roster={roster}
         onLanguageChange={actions.setLanguage}
         onAddCell={() => actions.addCell(null)}
         onLeave={isTeacher ? () => void sessionActions.end() : sessionActions.leave}
       />
 
-      <main className="mx-auto max-w-5xl px-4 pt-5 pb-24">
+      <main
+        className={
+          isTeacher
+            ? 'mx-auto max-w-5xl px-4 pt-5 pb-24'
+            : 'mx-auto max-w-7xl px-4 pt-5 pb-24'
+        }
+      >
         <p className="mb-4 font-mono text-[11px] text-ink-600">
           <span className="text-ink-400">
             {isTeacher ? 'teaching' : 'your private copy'}
@@ -110,6 +140,37 @@ function Notebook({
           </span>
         </p>
 
+        {/*
+          Said while it is happening, not discovered afterwards. Nothing is
+          queued for replay — see `sync` in useNotebook — so an edit made now is
+          an edit the next snapshot will not contain, and the user is entitled
+          to know that before they keep typing.
+        */}
+        {(!connected || unsaved || stale) && (
+          <p
+            role="status"
+            className="mb-4 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 font-mono text-[11px] text-amber-300"
+          >
+            {!connected
+              ? 'reconnecting… your changes are not being saved'
+              : stale
+                ? // Being behind and unable to ask for a snapshot is a state a
+                  // client can sit in for a while — throttled, then retrying on
+                  // a timer. It must never be silent: a notebook that has
+                  // stopped updating looks exactly like one that is up to date.
+                  'catching up… this notebook may be out of date'
+                : 'reconnecting… recent changes may not have been saved'}
+          </p>
+        )}
+
+        <div
+          className={
+            isTeacher
+              ? undefined
+              : 'lg:grid lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start lg:gap-5'
+          }
+        >
+          <div className="min-w-0">
         {cells.length === 0 ? (
           <div className="rounded-md border border-dashed border-ink-800 bg-card/40 px-6 py-14 text-center">
             <p className="font-mono text-[13px] text-ink-400">
@@ -149,6 +210,19 @@ function Notebook({
             add cell
           </button>
         )}
+          </div>
+
+          {/*
+            Students only. The teacher's own document IS the canonical one, so
+            showing them a second copy of it would be showing them the same
+            thing twice.
+          */}
+          {!isTeacher && (
+            <div className="mt-5 lg:sticky lg:top-19 lg:mt-0">
+              <CanonicalPane canonical={canonical} connected={connected} />
+            </div>
+          )}
+        </div>
       </main>
     </div>
   )

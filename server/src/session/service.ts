@@ -1,9 +1,11 @@
 import { config } from '../config.js'
 import type { LanguageId } from '../execution/languages.js'
 import { generateJoinCode } from './codes.js'
+import { publishSessionEvent } from './events.js'
 import { sessionStore } from './index.js'
 import {
   applyDocAction,
+  emptyDoc,
   forkDoc,
   type DocAction,
   type DocRejection,
@@ -220,7 +222,7 @@ export async function createSession(input: {
     joinCode,
     language: input.language,
     ownerId: participant.id,
-    notebook: { cells: [] },
+    notebook: emptyDoc(),
     participants: { [participant.id]: participant },
     workspaces: {},
     createdAt: now,
@@ -306,6 +308,10 @@ export async function joinSession(input: {
       sessionId: session.id,
       participantId: participant.id,
     })
+
+    // Announced from INSIDE the lock, after the write. See `applyAction` for
+    // why the position matters rather than merely being tidy.
+    publishSessionEvent({ type: 'roster/changed', sessionId: session.id })
 
     return { ok: true, session, token, participant }
   })
@@ -422,6 +428,83 @@ export function ownDocument(
 }
 
 /**
+ * Everything this participant needs to catch up, in ONE read.
+ *
+ * ── Why one call and not two ───────────────────────────────────────────────
+ * This replaced separate own-document and canonical readers, and the merge is
+ * a rate-limiting fix rather than tidiness. Every reconnection resynced twice,
+ * so a flapping laptop spent two units of a per-minute budget per reconnect and
+ * reached the ceiling during ordinary churn. Halving the natural rate is the
+ * cheapest way to move an honest client away from a limit meant for scripts.
+ *
+ * It also means both documents come from ONE `getLiveSession`, so a client can
+ * never be handed a fork and a canonical notebook read a moment apart.
+ *
+ * ── Why a socket re-reads at all ───────────────────────────────────────────
+ * A socket resolved its participant once, at handshake, and may be hours into a
+ * lesson by the time it asks. Serving documents out of the session object
+ * captured then would hand back the classroom as it was when someone opened
+ * their laptop. So this re-reads, exactly as `applyAction` re-reads inside its
+ * lock, and reaches the participant's document through the same `ownDocument` —
+ * which still takes no identifier, so there is still nothing here to point at
+ * someone else's work.
+ */
+export interface SessionSnapshot {
+  /** This participant's own document — their fork, or the canonical notebook. */
+  doc: NotebookDoc
+  /**
+   * The teacher's live notebook, for everyone who is not the teacher.
+   *
+   * NULL FOR THE OWNER, because their `doc` above IS the canonical notebook and
+   * sending it twice would be a second copy of the same document that a client
+   * then has to know to ignore.
+   *
+   * NEW IN PHASE 3B for everyone else, and worth stating as a disclosure rather
+   * than slipping in as plumbing: in 3a a student received a frozen copy of the
+   * teacher's notebook at join time and never saw it again. Now they can read
+   * it live. That is the feature, and it is the one place this phase widens what
+   * a student may see. The gate is session membership — the same fact
+   * `authenticate` establishes, re-tested here against the freshly-read session.
+   * No student's fork is reachable through this in either direction.
+   */
+  canonical: NotebookDoc | null
+  language: LanguageId
+}
+
+export async function sessionSnapshot(
+  sessionId: string,
+  participantId: string,
+): Promise<SessionSnapshot | null> {
+  const session = await getLiveSession(sessionId)
+  if (!session) return null
+
+  const participant = session.participants[participantId]
+  if (!participant) return null
+
+  const owner = isOwner(session, participant)
+  return {
+    doc: ownDocument(session, participant),
+    canonical: owner ? null : session.notebook,
+    language: session.language,
+  }
+}
+
+/**
+ * The roster, re-read for a participant already known to own the session.
+ *
+ * Takes no acting participant because ownership was decided by the caller — on
+ * HTTP by `isOwner` in the route, on sockets by owner-room membership, which is
+ * itself `isOwner` evaluated at handshake against a field that cannot change.
+ * See `rosterFor` for what it deliberately never contains.
+ */
+export async function rosterSnapshot(sessionId: string): Promise<
+  ReturnType<typeof rosterFor> | null
+> {
+  const session = await getLiveSession(sessionId)
+  return session ? rosterFor(session) : null
+}
+
+/**
  * A student's fork, read by the teacher.
  *
  * The one route in the system that accepts a participant id, and therefore the
@@ -506,6 +589,17 @@ export async function applyAction(
   sessionId: string,
   participantId: string,
   action: ActionInput,
+  /**
+   * An opaque correlation token from the caller, echoed on the broadcast this
+   * mutation produces. Optional because HTTP has nothing to correlate; the
+   * socket transport passes the client's action id so the tab that sent it can
+   * tell its own echo apart from a sibling tab's.
+   *
+   * NOTHING IS DECIDED FROM IT. It is not looked up, compared or trusted — it
+   * travels from one client, through here, back to that client's own
+   * connections and nowhere else.
+   */
+  actionId: string | null = null,
 ): Promise<ActionResult> {
   return serialise(sessionId, async (): Promise<ActionResult> => {
     // Re-read inside the lock. The session handed to the route by the auth
@@ -527,6 +621,18 @@ export async function applyAction(
       session.updatedAt = now
       session.expiresAt = expiryFor(session.createdAt, now)
       await sessionStore.set(session)
+
+      // No `rev`, because no document moved. The payload is the language
+      // itself rather than a delta, which makes a lost one self-healing: the
+      // next snapshot carries the current value and a client that missed the
+      // announcement is corrected without anything having to detect that it
+      // was missed.
+      publishSessionEvent({
+        type: 'session/language',
+        sessionId: session.id,
+        language: session.language,
+      })
+
       return { ok: true, doc: ownDocument(session, participant), language: session.language }
     }
 
@@ -544,6 +650,32 @@ export async function applyAction(
     session.updatedAt = now
     session.expiresAt = expiryFor(session.createdAt, now)
     await sessionStore.set(session)
+
+    /**
+     * ANNOUNCED FROM INSIDE THE LOCK, and the position is the point.
+     *
+     * Published here, publication order is commit order by construction: the
+     * next writer for this session cannot begin until this function returns, so
+     * no second announcement can overtake this one. Published by the CALLER
+     * instead — after the returned promise resolves — ordering would be
+     * inherited from however the runtime happens to schedule the continuations,
+     * which is the same mistake `serialise` exists to stop making. A client
+     * that receives two changes in the wrong order sees a document the server
+     * never had.
+     *
+     * `rev` comes from `result.doc`, which was produced from the session
+     * re-read inside this lock, so two concurrent writes cannot mint the same
+     * number.
+     */
+    publishSessionEvent({
+      type: 'doc/changed',
+      sessionId: session.id,
+      participantId: participant.id,
+      canonical: owner,
+      rev: result.doc.rev,
+      action,
+      actionId,
+    })
 
     return { ok: true, doc: result.doc, language: session.language }
   })
@@ -565,6 +697,11 @@ export async function endSession(
     if (session.ownerId !== participantId) return false
 
     await reap(session)
+    // Everyone finds out now rather than on their next request. This is the
+    // only announcement made after a DELETE rather than a write, and it is
+    // still inside the lock, so nothing can commit into a session that has
+    // already been reported gone.
+    publishSessionEvent({ type: 'session/ended', sessionId: session.id })
     return true
   })
 }

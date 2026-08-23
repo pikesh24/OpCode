@@ -10,6 +10,20 @@ import { defineConfig } from 'vitest/config'
  */
 export default defineConfig({
   /**
+   * The same flag vite.config.ts defines, because this config deliberately does
+   * not extend it.
+   *
+   * Without this the identifier is UNDEFINED at runtime rather than falsy, so
+   * `realtime-listeners.test.ts` — which imports the app's socket client —
+   * throws a ReferenceError instead of skipping the dev block. Set true so the
+   * dev path is the one under test; the `typeof window` guard inside it is what
+   * keeps it inert in Node.
+   */
+  define: {
+    __OPCODE_DEVTOOLS__: 'true',
+  },
+
+  /**
    * The `@` alias has to be repeated here for the same reason: this config
    * deliberately does not extend vite.config.ts, so it does not inherit the
    * alias either. Unit tests that import application modules by their real

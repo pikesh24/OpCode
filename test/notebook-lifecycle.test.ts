@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
-import { createServer, type ViteDevServer } from 'vite'
 
 import { probeApi, REQUIRE_API } from './helpers/api.js'
+import { startApp, type AppServer } from './helpers/app.js'
 import { Browser } from './helpers/cdp.js'
 import { findChrome, REQUIRE_BROWSER } from './helpers/chrome.js'
 
@@ -39,7 +39,7 @@ const browserPreflight = findChrome()
 const apiPreflight = await probeApi()
 const canRun = browserPreflight.ok && apiPreflight.ok
 
-let vite: ViteDevServer
+let app: AppServer
 let browser: Browser
 
 const CELLS = 'document.querySelectorAll("article").length'
@@ -62,13 +62,10 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 900))
 beforeAll(async () => {
   if (!canRun) return
 
-  vite = await createServer({ server: { port: 0 }, logLevel: 'error' })
-  await vite.listen()
-  const url = vite.resolvedUrls?.local?.[0]
-  if (!url) throw new Error('Vite dev server started but reported no URL')
+  app = await startApp()
 
   browser = await Browser.launch(browserPreflight.executable!)
-  await browser.goto(url)
+  await browser.goto(app.url)
 
   /**
    * Through the gate as a teacher.
@@ -96,7 +93,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await browser?.close()
-  await vite?.close()
+  await app?.close()
 })
 
 test.runIf(!browserPreflight.ok && REQUIRE_BROWSER)(
@@ -179,6 +176,76 @@ describe.skipIf(!canRun).sequential('notebook cell lifecycle', () => {
          .every(e => e.querySelector('.view-lines')?.textContent !== undefined)`,
     )
     expect(alive).toBe(true)
+  })
+
+  /* ── Phase 3b-i: the socket's listeners ─────────────────────────────────
+   *
+   * The bug class this section exists for is the one this suite could NOT see
+   * before: a listener registered twice and never removed. It keeps every count
+   * correct and throws nothing, so "0 exceptions and the right number of cells"
+   * stays true while the leak accumulates — and StrictMode's double-invoked
+   * effects make it accumulate at twice the rate.
+   *
+   * `window.__opcodeRealtime` is a development-only handle (see
+   * `lib/realtime.ts`), which is exactly why this suite must run against the
+   * dev server — the same reason StrictMode already required it.
+   */
+
+  test('the socket connects and exposes its listener count', async () => {
+    await browser.waitFor(
+      "window.__opcodeRealtime?.status() === 'connected'",
+      'the socket to connect',
+    )
+
+    // Non-zero: the notebook, the roster and the status subscriptions are all
+    // registered. A zero here would mean nothing is listening at all.
+    const count = await browser.evaluate<number>('window.__opcodeRealtime.listenerCount()')
+    expect(count).toBeGreaterThan(0)
+  })
+
+  test('mounting and unmounting cells does not accumulate listeners', async () => {
+    const before = await browser.evaluate<number>(
+      'window.__opcodeRealtime.listenerCount()',
+    )
+
+    // A full cycle: add a cell, then remove one. Subscriptions live at the
+    // notebook level, so this must not move the number at all.
+    await browser.clickByLabel('Insert cell below', 0)
+    await settle()
+    await browser.clickByLabel('Delete cell', 0)
+    await settle()
+
+    const after = await browser.evaluate<number>('window.__opcodeRealtime.listenerCount()')
+    expect(after).toBe(before)
+    expect(failureReport()).toBe('')
+  })
+
+  /**
+   * THE CLOSING ASSERTION.
+   *
+   * Ending the session unmounts the whole notebook tree. Every subscription
+   * registered on the way in must be gone on the way out — and the count is
+   * captured through a reference taken BEFORE teardown, because teardown also
+   * removes the handle itself.
+   */
+  test('ending the session removes every listener', async () => {
+    // Returns a number, not the handle: CDP serialises the result by value and
+    // the client's object graph reaches the socket, which it refuses with
+    // "Object reference chain is too long".
+    await browser.evaluate('(window.__probe = window.__opcodeRealtime, 1)')
+
+    await browser.clickByLabel('End session for everyone')
+    await browser.waitFor(
+      '[...document.querySelectorAll("button")].some(b => b.textContent.trim() === "start a session")',
+      'the gate to come back',
+    )
+    await settle()
+
+    expect(await browser.evaluate<number>('window.__probe.listenerCount()')).toBe(0)
+    // And the handle went with it, so nothing is holding a closed client.
+    expect(await browser.evaluate<boolean>('window.__opcodeRealtime === undefined')).toBe(
+      true,
+    )
   })
 
   test('the whole session produced no exceptions or console errors', async () => {

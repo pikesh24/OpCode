@@ -248,6 +248,31 @@ export class Browser {
     if (outcome === 'MISSING') throw new Error(`No element matching "${selector}"`)
   }
 
+  /** Focuses an element, so keyboard input has somewhere to land. */
+  async focus(selector: string): Promise<void> {
+    const outcome = await this.evaluate<string>(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return 'MISSING';
+      el.focus();
+      return 'ok';
+    })()`)
+    if (outcome === 'MISSING') throw new Error(`No element matching "${selector}"`)
+  }
+
+  /**
+   * Types into whatever is focused, through the BROWSER rather than through the
+   * DOM.
+   *
+   * `Input.insertText` is a real input event from Chrome's perspective, which is
+   * what Monaco needs: it listens on a hidden textarea and reconciles its model
+   * from input events, so setting `.value` on that textarea would change nothing
+   * the editor ever reads. This is the same trap `fill` documents for React
+   * inputs, one layer further down.
+   */
+  async insertText(text: string): Promise<void> {
+    await this.send('Input.insertText', { text })
+  }
+
   async close(): Promise<void> {
     try {
       this.#socket.close()
