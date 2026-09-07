@@ -112,46 +112,119 @@ function serialise<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
  * moment it is reaped there is a window — a whole minute, by default — in which
  * a stale session is still sitting in the store. Anything that trusted the
  * sweeper alone would serve that session, which turns the idle timeout from a
- * guarantee into a suggestion. The sweeper exists to reclaim MEMORY; this
- * function is what makes expiry true.
+ * guarantee into a suggestion. THIS FUNCTION IS WHAT MAKES EXPIRY TRUE, and
+ * `session-expiry.test.ts` proves it by never running the sweeper at all.
+ *
+ * ── DETECTION ONLY. It used to reclaim, and that was the bug ───────────────
+ * This previously called `reap` on the way out, which looked like tidiness and
+ * was the root of three separate defects — because `getLiveSession` is reached
+ * from `authenticate` (every handshake and every HTTP request) and from the
+ * socket read paths, none of which hold the per-session write lock. So the
+ * majority of reclamations happened OUTSIDE the lock:
+ *
+ *   - A `session/ended` announcement could not be published from `reap`
+ *     without putting publication outside the critical section on most paths,
+ *     breaking the property that publication order IS commit order by
+ *     construction rather than by however the runtime scheduled continuations.
+ *     So expiry announced nothing, and an expired session's sockets stayed
+ *     connected, in their rooms, in the presence map — a client sitting on a
+ *     frozen notebook believing it was still in a lesson.
+ *   - Two readers could reap the same session concurrently, and `reap` was not
+ *     idempotent (see `releaseJoinCode`).
+ *   - Wrapping `reap` in `serialise` was not available as a fix: three of its
+ *     callers are already inside the chain for that key, and a nested
+ *     acquisition deadlocks.
+ *
+ * Detection and reclamation are therefore split. This function decides whether
+ * a session is alive — the actual guarantee, unchanged — and reclamation
+ * belongs to the sweeper alone, where it can hold the lock. The cost is that an
+ * expired session occupies memory until the next sweep, at most one minute,
+ * which is already what the sweeper's existence concedes.
  */
 async function getLiveSession(id: string): Promise<Session | null> {
   const session = await sessionStore.get(id)
   if (!session) return null
-
-  if (Date.now() >= session.expiresAt) {
-    await reap(session)
-    return null
-  }
-
+  if (Date.now() >= session.expiresAt) return null
   return session
 }
 
-/** Removes a session and everything indexed against it. */
+/**
+ * Removes a session and everything indexed against it.
+ *
+ * MUST BE CALLED INSIDE `serialise` FOR THIS SESSION. Both remaining callers —
+ * `endSession` and the sweeper — are, and that is what makes the announcement
+ * beside each call site ordered against every other write to the same session.
+ * Deliberately not wrapped in `serialise` here: both callers already hold the
+ * chain for this key, and re-entering it would deadlock.
+ *
+ * `releaseJoinCode` is passed the session id so the release is conditional. A
+ * reap that somehow ran twice can no longer delete a code that a different
+ * classroom has claimed in between.
+ */
 async function reap(session: Session): Promise<void> {
   await sessionStore.delete(session.id)
-  await sessionStore.releaseJoinCode(session.joinCode)
+  await sessionStore.releaseJoinCode(session.joinCode, session.id)
   await sessionStore.dropTokensForSession(session.id)
 }
 
 /**
- * Reclaims memory from expired sessions. Returns how many it removed.
+ * THE ONLY PLACE A SESSION IS RECLAIMED. Returns how many it removed.
  *
  * Uses `list()`, which the store contract flags as a keyspace scan on Redis —
  * allowed here precisely because this is a background job and not a path a
  * student hits. A Redis implementation would delete this function outright in
  * favour of native key TTLs, which is the better answer and is unavailable to a
  * Map.
+ *
+ * ── Three things this does that the previous version did not ───────────────
+ *
+ * 1. IT TAKES THE LOCK. The old version deleted with no lock at all, while
+ *    `applyAction` might be mid-critical-section holding a copy of the whole
+ *    session. If the delete landed between that read and its write-back,
+ *    `sessionStore.set` RESURRECTED the expired session — with its join code
+ *    already released. Same class as the lost update this file's `serialise`
+ *    exists to prevent, arrived at from the sweeper side, and it predates the
+ *    real-time transport entirely.
+ *
+ * 2. IT RE-CHECKS `expiresAt` INSIDE THE LOCK. `list()` produced a copy taken
+ *    before this queued, and a session can be touched back to life while this
+ *    waits its turn. Reaping on the strength of the stale copy would delete a
+ *    classroom somebody had just spoken in.
+ *
+ * 3. IT ANNOUNCES. `session/ended` is published here, inside the critical
+ *    section, immediately after the store write — the same position
+ *    `applyAction` and `endSession` publish from, for the same reason. This is
+ *    what finally makes expiry drop sockets: the subscriber in `realtime/`
+ *    disconnects the room and clears presence, so an expired session no longer
+ *    leaves clients attached to a classroom that no longer exists.
+ *
+ * The captured `now` is used for the re-check rather than a fresh reading, so a
+ * sweep is a decision about one instant. A session that expires midway through
+ * a long sweep is left for the next one, which is a minute away and already the
+ * guarantee this function operates under.
+ *
+ * One session per lock acquisition, sequentially rather than in parallel: these
+ * are independent keys, but a background job has no deadline, and contending
+ * for every session's write chain at once would put the sweeper in front of
+ * live traffic.
  */
 export async function sweepExpiredSessions(now = Date.now()): Promise<number> {
-  const sessions = await sessionStore.list()
+  const candidates = await sessionStore.list()
   let removed = 0
 
-  for (const session of sessions) {
-    if (now >= session.expiresAt) {
+  for (const candidate of candidates) {
+    const reaped = await serialise(candidate.id, async () => {
+      // Re-read inside the lock. `candidate` is a copy from before this queued.
+      const session = await sessionStore.get(candidate.id)
+      if (!session) return false
+      if (now < session.expiresAt) return false
+
       await reap(session)
-      removed += 1
-    }
+      publishSessionEvent({ type: 'session/ended', sessionId: session.id })
+      return true
+    })
+
+    if (reaped) removed += 1
   }
 
   return removed

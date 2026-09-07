@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, type Dispatch } from 'react'
 
-import { ExecutionError, executeCell } from '@/lib/api'
+import type { RunUpdate } from '@/lib/realtime'
 import type { RealtimeClient } from '@/lib/realtime'
 import type { ServerAction, ServerNotebook } from '@/lib/session-api'
 import type { Cell, LanguageId, NotebookState } from '@/types'
@@ -35,6 +35,8 @@ export interface NotebookActions {
    * stay referentially stable — see the note above.
    */
   runCell: (id: string, code: string) => void
+  /** Stops this participant's run of a cell, if they have one. */
+  cancelRun: (id: string) => void
   /**
    * Puts back text a resync overwrote, as an ordinary edit.
    *
@@ -85,6 +87,27 @@ function hydrate(cell: ServerNotebook['cells'][number]): Cell {
 
 /** How long a cell must go untouched before its text is sent. */
 const EDIT_FLUSH_MS = 500
+
+/**
+ * What a student is told when a run produced no result.
+ *
+ * Deliberately separate from `ExecutionOutcome`, which describes a program that
+ * RAN and hit a limit — that is the student's bug and their code is where the
+ * fix is. Everything here is the system's problem, and the wording says so, so
+ * that nobody goes off optimising a loop because the class was busy.
+ */
+function runFailureMessage(reason: RunUpdate['reason']): string {
+  switch (reason) {
+    case 'QUEUE_TIMEOUT':
+      return 'The class is busy and this run was dropped. Try running it again.'
+    case 'CANCELLED':
+      return 'This run was cancelled.'
+    case 'SESSION_ENDED':
+      return 'This session ended before the run finished.'
+    default:
+      return 'Could not reach the execution server.'
+  }
+}
 
 export function useNotebook(
   session: NotebookSession,
@@ -272,16 +295,30 @@ export function useNotebook(
     [sync],
   )
 
-  // One in-flight run per cell. Re-running aborts the previous attempt, so a
-  // slow first response can never overwrite a fast second one.
-  const inFlight = useRef(new Map<string, AbortController>())
+  /**
+   * Cells this client currently has a run outstanding for.
+   *
+   * Replaces the map of `AbortController`s the HTTP path needed. Execution is
+   * now a server-side job, so cancelling is a message rather than a local
+   * abort, and the thing worth remembering is which cells to cancel on the way
+   * out rather than which requests to tear down.
+   *
+   * A slow first response can no longer overwrite a fast second one either —
+   * that is handled by the `runId` correlation in the reducer, which is
+   * strictly stronger than aborting, because it also covers an update that was
+   * already on the wire when the second run was submitted.
+   */
+  const running = useRef(new Set<string>())
 
   useEffect(() => {
-    const pending = inFlight.current
+    const active = running.current
     const edits = pendingEdits.current
+    const client = realtimeRef.current
     return () => {
-      for (const controller of pending.values()) controller.abort()
-      pending.clear()
+      // Tell the server to stop what it is doing for us. Best-effort: if the
+      // socket has already gone, the session teardown drops these jobs anyway.
+      for (const id of active) client?.cancelRun(id)
+      active.clear()
       // Deliberately dropped rather than flushed: unmount means the session is
       // being left, and firing requests on the way out would race the teardown.
       for (const timer of edits.values()) clearTimeout(timer)
@@ -366,6 +403,28 @@ export function useNotebook(
       }),
 
       realtime.on('action:rejected', (payload) => {
+        /**
+         * Was this a refusal of a DOCUMENT action this client sent?
+         *
+         * Read before the delete below, because the delete is what would make
+         * the answer no. `pending` holds the `actionId` of every document
+         * mutation awaiting its echo, and nothing else is ever put in it — a
+         * run submission is correlated by `runId`, which was never registered
+         * here.
+         *
+         * This distinction did not exist when the handler was written, because
+         * every rejection WAS a document action. Phase 3b-ii added two that are
+         * not (`QUEUE_FULL`, and `RATE_LIMITED` against a run), and a hand-run
+         * attack caught the consequence: sixteen `QUEUE_FULL` refusals sent
+         * this client off to fetch a whole document that had not changed. It
+         * was bounded — resync coalescing made it one request, not sixteen —
+         * so it was not the T9 flood, but it is the same shape, and the fix is
+         * the structural one rather than another reason code in the list below.
+         * A future run-only refusal is now handled correctly by default.
+         */
+        const wasOurDocumentAction =
+          payload.actionId !== null && pending.current.has(payload.actionId)
+
         if (payload.actionId) pending.current.delete(payload.actionId)
 
         if (payload.reason === 'SESSION_GONE') {
@@ -399,8 +458,72 @@ export function useNotebook(
          * the two now disagree. Resyncing is the only honest response —
          * anything cleverer would be this client deciding what the document
          * ought to look like, which is the server's job.
+         *
+         * Gated on it having actually been a document action. A refused RUN
+         * leaves the document exactly as it was, so fetching it again answers a
+         * question nobody asked and spends a budget that exists to bound
+         * precisely that (an empty message answered with a whole document).
          */
-        realtime.resync()
+        if (wasOurDocumentAction) realtime.resync()
+      }),
+
+      /**
+       * EXECUTION RESULTS, and this is the only place they arrive.
+       *
+       * Delivered to every connection this participant holds, so a run started
+       * in one tab shows its output in both — the same property the document
+       * echo has, for the same reason: a run belongs to a person, not to a
+       * connection.
+       *
+       * Every branch carries the `runId` through to the reducer, which drops
+       * updates for a run this cell has already superseded.
+       */
+      realtime.on('run:update', (update: RunUpdate) => {
+        const { cellId: id, runId } = update
+
+        switch (update.status) {
+          case 'queued':
+            dispatch({
+              type: 'cell/runQueued',
+              id,
+              runId,
+              position: update.position ?? 1,
+            })
+            return
+
+          case 'running':
+            dispatch({ type: 'cell/runStarted', id, runId })
+            return
+
+          case 'done': {
+            running.current.delete(id)
+            if (!update.result) return
+            const { outcome, ...result } = update.result
+            dispatch({ type: 'cell/runFinished', id, runId, result, outcome })
+            return
+          }
+
+          case 'failed':
+            running.current.delete(id)
+            dispatch({
+              type: 'cell/runFailed',
+              id,
+              runId,
+              /**
+               * OUR words, never the server's.
+               *
+               * The server sends a reason code, not a sentence, and this is
+               * where it becomes something a student can act on. A queue
+               * timeout in particular has to invite a retry — the run never
+               * happened and their code is not at fault — while being a message
+               * A PERSON acts on. Nothing here retries on its own, which is the
+               * rule T9 left behind: a refusal is never answered with more
+               * traffic.
+               */
+              message: runFailureMessage(update.reason),
+            })
+            return
+        }
       }),
 
       realtime.onStatus((status) => {
@@ -423,9 +546,17 @@ export function useNotebook(
 
   // `dispatch`, the refs and the callbacks are all stable, so this is built once.
   const actions = useMemo<NotebookActions>(() => {
-    const abort = (id: string) => {
-      inFlight.current.get(id)?.abort()
-      inFlight.current.delete(id)
+    /**
+     * Stops whatever run this cell has, if any.
+     *
+     * Called before any action that makes an outstanding run meaningless —
+     * deleting the cell, reverting it, restoring rescued text. The server
+     * ignores a cancel for a cell with no job, so this is safe to call
+     * unconditionally and there is nothing to check first.
+     */
+    const cancel = (id: string) => {
+      if (!running.current.delete(id)) return
+      realtimeRef.current?.cancelRun(id)
     }
 
     return {
@@ -447,7 +578,7 @@ export function useNotebook(
       },
 
       deleteCell: (id) => {
-        abort(id)
+        cancel(id)
         // Drop any queued text for a cell that is about to stop existing —
         // sending it after the delete would be a 409 for a cell the server has
         // already removed.
@@ -473,7 +604,7 @@ export function useNotebook(
       // Reverting clears the output, so a run still in flight for the old code
       // must not be allowed to land afterwards and repopulate it.
       revertCell: (id) => {
-        abort(id)
+        cancel(id)
         const timer = pendingEdits.current.get(id)
         if (timer) {
           clearTimeout(timer)
@@ -489,7 +620,7 @@ export function useNotebook(
        * same chokepoint. Nothing about recovering lost text is privileged.
        */
       restoreRescued: (id, code) => {
-        abort(id)
+        cancel(id)
         dispatch({ type: 'cell/restoreRescued', id })
         sync({ type: 'cell/edit', id, code })
       },
@@ -498,43 +629,62 @@ export function useNotebook(
         dispatch({ type: 'cell/discardRescued', id })
       },
 
+      /**
+       * Asks the server to run a cell.
+       *
+       * ── Why this is an emit and no longer a fetch ─────────────────────────
+       * Execution is a queued, server-owned job as of phase 3b-ii. The old
+       * `POST` returned the result in its own response, which meant the request
+       * had to stay open for the whole wait — and once there is a queue, "the
+       * whole wait" includes however long the class is ahead of you. A run is
+       * now submitted and answered by `run:update`, so waiting costs no open
+       * request and the student can be told where they are in the queue while
+       * it happens.
+       *
+       * The HTTP route still exists and still works; it goes through the same
+       * queue, so it is a fallback rather than a second way to run code.
+       */
       runCell: (id, code) => {
         // The code about to run must be what the server has, or a student would
         // see results for text the server never received.
         flushEdit(id, code)
 
-        // Aborting the previous attempt is what stops a slow first response
-        // from landing after a fast second one and overwriting it.
-        abort(id)
-        const controller = new AbortController()
-        inFlight.current.set(id, controller)
+        const runId = crypto.randomUUID()
 
-        dispatch({ type: 'cell/runStarted', id })
+        /**
+         * Optimistically `queued`, before the server has said anything.
+         *
+         * This also supersedes any earlier run of this cell: the reducer stores
+         * the new `runId`, and every update carrying the old one is ignored
+         * from here on. That is what stops the cancellation of the previous
+         * attempt — which the server is about to send — from landing on this
+         * one and showing it as failed.
+         */
+        dispatch({ type: 'cell/runSubmitted', id, runId })
+        running.current.add(id)
 
         // `code` is the snapshot taken at click time: the student may keep
         // typing while it runs, and the result describes what actually ran.
-        const { sessionId, token } = sessionRef.current
-        executeCell(sessionId, token, code, controller.signal)
-          .then(({ result, outcome }) => {
-            if (controller.signal.aborted) return
-            dispatch({ type: 'cell/runFinished', id, result, outcome })
-          })
-          .catch((err: unknown) => {
-            if (controller.signal.aborted) return
-            dispatch({
-              type: 'cell/runFailed',
-              id,
-              message:
-                err instanceof ExecutionError
-                  ? err.message
-                  : 'Something went wrong running this cell.',
-            })
-          })
-          .finally(() => {
-            if (inFlight.current.get(id) === controller) {
-              inFlight.current.delete(id)
-            }
-          })
+        if (realtimeRef.current?.submitRun(runId, id, code)) return
+
+        /**
+         * Nowhere to send it, so say so rather than spinning.
+         *
+         * Not queued for later, for the reason `sync` gives about actions: a
+         * run replayed on reconnect executes code the student may have changed
+         * or abandoned, and answers a question nobody is still asking.
+         */
+        running.current.delete(id)
+        dispatch({
+          type: 'cell/runFailed',
+          id,
+          runId,
+          message: 'Not connected. Reconnect to run this cell.',
+        })
+      },
+
+      cancelRun: (id) => {
+        cancel(id)
       },
     }
   }, [sync, queueEdit, flushEdit])

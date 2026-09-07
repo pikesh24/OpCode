@@ -1,6 +1,6 @@
 import { io, type Socket } from 'socket.io-client'
 
-import type { LanguageId } from '@/types'
+import type { ExecutionOutcome, ExecutionResult, LanguageId } from '@/types'
 import type { ServerAction, ServerNotebook } from '@/lib/session-api'
 
 const API_BASE = import.meta.env.VITE_API_URL ?? 'http://localhost:4000'
@@ -69,6 +69,33 @@ export interface ActionRejected {
   reason: string
 }
 
+/** Why a job ended without a result. Mirrors the server's `JobFailureReason`. */
+export type JobFailureReason =
+  | 'QUEUE_TIMEOUT'
+  | 'CANCELLED'
+  | 'SESSION_ENDED'
+  | 'BACKEND_UNAVAILABLE'
+
+/**
+ * One update about one of THIS participant's runs.
+ *
+ * Note what the server does not send: no participant id and no job id. Whose
+ * run this is, is implied by the fact that it arrived here at all — the server
+ * fans job updates to one participant's room and nowhere else. `runId` is this
+ * client's own token coming back.
+ */
+export interface RunUpdate {
+  runId: string
+  cellId: string
+  status: 'queued' | 'running' | 'done' | 'failed'
+  /** 1-based place in the queue. Present only on `queued`. */
+  position?: number
+  /** Present only on `done`. */
+  result?: ExecutionResult & { outcome: ExecutionOutcome }
+  /** Present only on `failed`. */
+  reason?: JobFailureReason
+}
+
 /** Every event this client listens for. Named so a typo is a compile error. */
 export interface ServerEvents {
   'notebook:changed': NotebookChanged
@@ -79,6 +106,7 @@ export interface ServerEvents {
   'roster:changed': { participants: RosterEntryLive[] }
   'session:ended': Record<string, never>
   'action:rejected': ActionRejected
+  'run:update': RunUpdate
 }
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'refused'
@@ -102,6 +130,10 @@ export interface RealtimeClient {
    */
   connect: () => void
   emitAction: (actionId: string, action: ServerAction) => boolean
+  /** Asks for a cell to be run. False when there is no connection. */
+  submitRun: (runId: string, cellId: string, code: string) => boolean
+  /** Asks for this participant's run of a cell to stop. */
+  cancelRun: (cellId: string) => void
   /**
    * Asks for a full snapshot of both documents.
    *
@@ -426,6 +458,34 @@ export function createRealtime(session: {
       if (!socket.connected) return false
       socket.emit('notebook:action', { actionId, action })
       return true
+    },
+
+    /**
+     * Asks for a cell to be run. Returns false when there is nothing to send it
+     * down, exactly as `emitAction` does and for the same reason: the caller
+     * has to be able to tell the user rather than showing a spinner forever.
+     *
+     * Nothing is queued client-side. A run held while offline and replayed on
+     * reconnect would execute code the student may have changed or abandoned
+     * minutes ago, and would deliver its answer to a question nobody is asking
+     * any more.
+     */
+    submitRun: (runId, cellId, code) => {
+      if (!socket.connected) return false
+      socket.emit('run:submit', { runId, cellId, code })
+      return true
+    },
+
+    /**
+     * Asks for this participant's run of a cell to stop.
+     *
+     * Names a CELL and never a job, which is the whole ownership model: the
+     * server finds the job from this connection's participant plus this cell,
+     * so there is no identifier here that could reach anyone else's work.
+     */
+    cancelRun: (cellId) => {
+      if (!socket.connected) return
+      socket.emit('run:cancel', { cellId })
     },
 
     resync: requestResync,

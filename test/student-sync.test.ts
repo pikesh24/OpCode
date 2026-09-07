@@ -382,6 +382,103 @@ describe.skipIf(!canRun).sequential('a student sees the teacher', () => {
     )
   })
 
+  /**
+   * THE SAME RULE, ON THE EXECUTION MESSAGE — phase 3b-ii.
+   *
+   * T9's flood existed because the client answered every refused resync with
+   * another resync. Execution is the next thing that can be refused, for two
+   * reasons now (the execute budget, and the queue being full), so the rule has
+   * to be re-checked rather than assumed to have been inherited.
+   *
+   * Two things are asserted, and the second is the one that would be easy to
+   * get wrong. First, refusals stop arriving once this test stops asking —
+   * nothing in the chain answers a refusal with more traffic. Second, a refused
+   * RUN does not make the client think it is stale: run rejections carry their
+   * `runId` in `actionId`, and the staleness handler keys on `actionId === null`
+   * precisely so that a throttled run is never mistaken for a throttled resync
+   * and never provokes the recovery path.
+   *
+   * ORDERED AFTER THE RESYNC TEST DELIBERATELY. An earlier draft sat before
+   * it and broke it: this test leaves refusals and job updates still flowing,
+   * and the resync test depends on a documented timing property (snapshots
+   * resolve after synchronous rejections, so the successful one lands last).
+   * Both tests exhaust a per-minute budget, so both belong at the end — and
+   * the one whose assertion is timing-sensitive goes first.
+   */
+  test('exhausting the run budget does not start a retry loop', async () => {
+    const staleBefore = await browser.evaluate<boolean>(
+      'window.__opcodeRealtime.stale()',
+    )
+
+    await browser.evaluate(`(() => {
+      window.__runRejects = []
+      const s = window.__opcodeRealtime.socket
+      s.on('action:rejected', p => window.__runRejects.push(p.reason))
+
+      /**
+       * Counts every message THIS TAB sends, which is the measurement that
+       * actually catches a retry loop. Counting rejections does not: a client
+       * that answers a refusal by fetching something ELSE — a whole document,
+       * say — emits traffic without producing another rejection, and a
+       * rejection-only assertion sits there reading green.
+       *
+       * That is not hypothetical. The hand-run Q13 attack found exactly one
+       * such emit, a full document resync provoked by QUEUE_FULL, which this
+       * assertion is the regression guard for.
+       */
+      window.__outbound = 0
+      const orig = s.emit.bind(s)
+      s.emit = (...a) => { window.__outbound++; return orig(...a) }
+
+      const uuid = () => crypto.randomUUID()
+      // Well past both the execute budget and the queue depth cap.
+      for (let i = 0; i < 60; i++) {
+        s.emit('run:submit', { runId: uuid(), cellId: uuid(), code: 'print(1)' })
+      }
+      window.__afterBurst = window.__outbound
+      return 1
+    })()`)
+
+    await settle()
+    const first = await browser.evaluate<number>('window.__runRejects.length')
+    const outboundFirst = await browser.evaluate<number>(
+      'window.__outbound - window.__afterBurst',
+    )
+    await settle()
+    await settle()
+    const later = await browser.evaluate<number>('window.__runRejects.length')
+    const outboundLater = await browser.evaluate<number>(
+      'window.__outbound - window.__afterBurst',
+    )
+
+    /**
+     * NOT ONE MESSAGE beyond the burst. A refused run tells this client nothing
+     * about its document, so nothing — not a retry, not a resync — may follow
+     * from it.
+     */
+    expect(outboundFirst).toBe(0)
+    expect(outboundLater).toBe(0)
+
+    // Some of the sixty are refused — that is the budget and the cap working.
+    // What must NOT happen is the count climbing once we have stopped asking.
+    expect(first).toBeGreaterThan(0)
+    expect(later).toBe(first)
+    expect(later).toBeLessThanOrEqual(60)
+
+    /**
+     * A refused run is not a reason to think the DOCUMENT is behind, so the
+     * recovery path is never entered and staleness is left exactly as it was.
+     *
+     * Asserted as UNCHANGED rather than as `false`, because whether this client
+     * is stale on arrival depends on which tests ran before it — and a test
+     * that only holds in one ordering is testing the ordering. What must be
+     * true in every ordering is that sixty refused runs move it neither way.
+     */
+    expect(await browser.evaluate<boolean>('window.__opcodeRealtime.stale()')).toBe(
+      staleBefore,
+    )
+  })
+
   test('ending the session drops the student back to the gate', async () => {
     await fetch(`${API_URL}/api/sessions/${sessionId}`, {
       method: 'DELETE',

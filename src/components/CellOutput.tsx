@@ -144,13 +144,35 @@ const SHELL = 'border-t border-ink-800/70 bg-ink-950/60'
 export function CellOutput({
   cell,
 }: {
-  cell: Pick<Cell, 'status' | 'result' | 'errorMessage'>
+  cell: Pick<Cell, 'status' | 'result' | 'errorMessage' | 'queuePosition'>
 }) {
   if (cell.status === 'idle') {
     return (
       <div className="border-t border-ink-800/70 bg-ink-950/40 px-3 py-1.5">
         <span className="font-mono text-[11px] tracking-wide text-ink-600 select-none">
           no output
+        </span>
+      </div>
+    )
+  }
+
+  /**
+   * WAITING, and said in words rather than shown as a spinner.
+   *
+   * A queued run and a running one look identical if both are "a thing is
+   * happening"; they are different facts and the student can act on the
+   * difference. Being told how many people are ahead is also what keeps a slow
+   * queue from reading as a broken one — a number that moves is evidence the
+   * system is alive, and a number that stops is evidence the class is busy
+   * rather than that an update went missing.
+   */
+  if (cell.status === 'queued') {
+    return (
+      <div className="border-t border-ink-800/70 bg-ink-950/40 px-3 py-1.5">
+        <span className="font-mono text-[11px] tracking-wide text-ink-400 select-none">
+          {cell.queuePosition && cell.queuePosition > 1
+            ? `queued — ${cell.queuePosition - 1} ahead of you…`
+            : 'queued…'}
         </span>
       </div>
     )

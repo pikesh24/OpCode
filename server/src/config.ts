@@ -44,6 +44,68 @@ const envSchema = z.object({
 
   /** How often the sweeper reaps expired sessions. See `session/service.ts`. */
   SESSION_SWEEP_INTERVAL_MS: z.coerce.number().int().positive().default(MINUTE),
+
+  /**
+   * How many execution jobs this application will let run at once.
+   *
+   * ── This is NOT `PISTON_MAX_CONCURRENT_JOBS`, and the distinction matters ──
+   * That one is the Piston container's own env var, and it defaults to 64. This
+   * one is the ceiling THIS server enforces before a job is ever sent upstream.
+   * They are two different numbers with a relationship — this must stay at or
+   * under the container's — and giving them one name is the drift bug that
+   * `ACTION_LIMIT_PER_PARTICIPANT` and `JOIN_FAILURE_LIMIT` are both structured
+   * to prevent. No test can assert the relationship, because the container's
+   * value is not readable from here; `.env.example` carries it in prose, which
+   * is the weakest link in this argument and is worth knowing about.
+   *
+   * ── Why 8 ──────────────────────────────────────────────────────────────────
+   * The binding constraint is memory, and the worst case is compiling: 256 MiB
+   * per job (`languages.ts`), against a WSL2 VM holding 4 GB in the development
+   * environment. 4 GB / 256 MiB = 16 jobs before the VM is exhausted, so 8 is
+   * half of the hard ceiling — leaving room for Piston itself, this process, and
+   * the OS. Left at Piston's default of 64 the arithmetic is 64 x 256 MiB = 16
+   * GB against a 4 GB VM, which is the gap recorded under T2 in `security.md`.
+   *
+   * It is not merely conservative: 30 students each running one job at 8-way
+   * concurrency is four job-slots of waiting, a handful of seconds. The queue in
+   * front of this makes the wait fair; this number makes it survivable.
+   */
+  MAX_CONCURRENT_JOBS: z.coerce.number().int().positive().max(64).default(8),
+
+  /**
+   * How many jobs one participant may have WAITING, on top of the one they may
+   * have running.
+   *
+   * Small on purpose, and it is not the control that protects the honest
+   * student. A re-run of a cell that is already queued REPLACES that queued job
+   * rather than consuming another slot (see `execution/queue.ts`), so the
+   * mistyped-and-fix-it case — the one a submit cap would otherwise strand —
+   * never reaches this limit at all. Getting here requires four different cells
+   * pending at once, which is a script or a misunderstanding, not a person
+   * correcting a typo.
+   *
+   * It also bounds memory: each waiting job holds a snapshot of the cell's code,
+   * up to `MAX_CELL_CODE_LENGTH`. Sixty seats x four held jobs x 100 KB is about
+   * 24 MB of worst-case queue, which is a number worth being able to state.
+   */
+  MAX_QUEUED_PER_PARTICIPANT: z.coerce.number().int().positive().default(3),
+
+  /**
+   * How long a job may WAIT before it is dropped unrun.
+   *
+   * A job that outlives the student's attention is worse than no job: it
+   * occupies a slot, runs code nobody is looking at any more, and delivers an
+   * answer to a question that was asked minutes ago. Thirty seconds is far
+   * beyond the expected wait (four job-slots, a few seconds) and well short of
+   * the point where a result stops meaning anything.
+   *
+   * Dropping is reported to the student as a distinct outcome inviting them to
+   * run it again. That invitation is safe — and does NOT repeat T9 — because
+   * the retry is a person clicking a button, bounded by human speed and by the
+   * execute budget that is consumed before admission. The CLIENT never retries
+   * on its own; see `useNotebook`.
+   */
+  MAX_QUEUE_WAIT_MS: z.coerce.number().int().positive().default(30_000),
 })
 
 const parsed = envSchema.safeParse(process.env)

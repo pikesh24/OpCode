@@ -24,8 +24,28 @@ export class PistonUnavailableError extends Error {}
  */
 const UPSTREAM_TIMEOUT_MS = MAX_JOB_BUDGET_MS + 5_000
 
-/** A runaway `print` loop should not be able to wedge the browser tab. */
-const MAX_STREAM_BYTES = 64 * 1024
+/**
+ * A runaway `print` loop should not be able to wedge the browser tab.
+ *
+ * ── A TOTAL, across all three streams. It used to be per stream ────────────
+ * This was `MAX_STREAM_BYTES`, applied to stdout, stderr and compile output
+ * independently, so the real per-job ceiling was three times this number. That
+ * never mattered while a result was one HTTP response body read by one client.
+ * It matters now: a result is a broadcast to every connection its owner holds,
+ * and a class finishing together turns 192 KB per job into megabytes of socket
+ * writes. The inbound side is already capped (`maxHttpBufferSize`); the
+ * outbound side had no ceiling at all.
+ *
+ * Renamed rather than redefined in place, because a constant whose name says
+ * "stream" while it bounds a whole result is exactly the sort of overstated
+ * name this file already apologises for elsewhere (see the UTF-16 note under
+ * Known limitations).
+ *
+ * The 64 KB figure itself is unchanged, and so is the mechanism that matters:
+ * truncation is measured by us and reported on a field the sandbox cannot
+ * write, never as a marker appended to output a program could forge.
+ */
+const MAX_RESULT_BYTES = 64 * 1024
 
 interface PistonStage {
   stdout?: string
@@ -43,29 +63,75 @@ interface PistonExecuteResponse {
   compile?: PistonStage
 }
 
-interface ClampedStream {
-  text: string
+interface ClampedResult {
+  stdout: string
+  stderr: string
+  compileOutput: string
   truncated: boolean
 }
 
 /**
- * Caps a stream, reporting the fact that it was cut OUT OF BAND.
+ * Caps the three streams against ONE shared budget, reporting the fact that
+ * anything was cut OUT OF BAND.
  *
- * This previously appended `… output truncated` to the stream itself, which
- * made the marker worthless as evidence: stdout is written by the student's
- * program, so a program that simply prints that line produces a byte-identical
- * response, and a program that legitimately overflows can be made to look like
- * it didn't by what it prints. There is no way to tell the two apart downstream.
+ * Truncation previously appended `… output truncated` to the stream itself,
+ * which made the marker worthless as evidence: stdout is written by the
+ * student's program, so a program that simply prints that line produces a
+ * byte-identical response, and a program that legitimately overflows can be
+ * made to look like it didn't by what it prints. There is no way to tell the
+ * two apart downstream.
  *
  * The truncation flag is ours — derived from a length we measured, carried on a
  * field the sandbox cannot write — so the UI can state it as fact. Same rule as
  * the outcome classification: never derive a fact from a channel the untrusted
  * party controls.
+ *
+ * ── Why the budget is shared out smallest-first ────────────────────────────
+ * A flat third each would be the obvious split and is worse in the case that
+ * actually happens: a program printing a megabyte to stdout while writing forty
+ * bytes of stderr would get its stderr kept (it fits) and its stdout cut at
+ * 21 KB, throwing away 43 KB of budget the other streams had no use for.
+ *
+ * So each stream is offered an equal share of what REMAINS, smallest first.
+ * Small streams take what they need and hand the rest on, and the large one
+ * ends up with everything left over. The practical effect is the one worth
+ * having: a short error message beside enormous output always survives intact,
+ * because the thing a student needs to read is almost never the big stream.
  */
-function clamp(value: string | undefined): ClampedStream {
-  if (!value) return { text: '', truncated: false }
-  if (value.length <= MAX_STREAM_BYTES) return { text: value, truncated: false }
-  return { text: value.slice(0, MAX_STREAM_BYTES), truncated: true }
+function clampAll(
+  stdout: string,
+  stderr: string,
+  compileOutput: string,
+): ClampedResult {
+  const streams: { key: keyof ClampedResult; text: string }[] = [
+    { key: 'stdout', text: stdout },
+    { key: 'stderr', text: stderr },
+    { key: 'compileOutput', text: compileOutput },
+  ]
+
+  // Smallest first, so each one only ever takes what it needs.
+  const order = [...streams].sort((a, b) => a.text.length - b.text.length)
+
+  const kept: Record<string, string> = {}
+  let remaining = MAX_RESULT_BYTES
+  let left = order.length
+  let truncated = false
+
+  for (const stream of order) {
+    const share = Math.floor(remaining / left)
+    const take = Math.min(stream.text.length, share)
+    if (take < stream.text.length) truncated = true
+    kept[stream.key] = stream.text.slice(0, take)
+    remaining -= take
+    left -= 1
+  }
+
+  return {
+    stdout: kept.stdout ?? '',
+    stderr: kept.stderr ?? '',
+    compileOutput: kept.compileOutput ?? '',
+    truncated,
+  }
 }
 
 function nullableNumber(value: number | null | undefined): number | null {
@@ -206,16 +272,37 @@ function stripToolchainNoise(output: string): string {
 export async function execute(
   code: string,
   language: LanguageId,
+  /**
+   * Cancels this call. Supplied by the queue when a student re-runs a cell that
+   * is already running, or when their session ends underneath them.
+   *
+   * COMBINED with the upstream timeout rather than replacing it, so a cancel
+   * cannot extend a job past the ceiling and a missing signal cannot remove it.
+   * Aborting here frees the slot on our side; the sandbox is still bounded by
+   * its own limits, which is what stops a cancelled job from running on unseen
+   * inside Piston for longer than `MAX_JOB_BUDGET_MS`.
+   *
+   * Named `cancelSignal` rather than `signal` because this function already has
+   * a `signal` — the kill signal Piston reports for the student's process. Two
+   * unrelated meanings of the word in one scope is how a refactor picks the
+   * wrong one.
+   */
+  cancelSignal?: AbortSignal,
 ): Promise<ExecuteResponse> {
   const runtime = PISTON_RUNTIMES[language]
   const limits = limitsFor(language)
+
+  const deadline = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
+  const abort = cancelSignal
+    ? AbortSignal.any([cancelSignal, deadline])
+    : deadline
 
   let response: Response
   try {
     response = await fetch(`${config.PISTON_URL}/api/v2/execute`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      signal: abort,
       body: JSON.stringify({
         language: runtime.language,
         version: runtime.version,
@@ -299,14 +386,12 @@ export async function execute(
     stderr = ''
   }
 
-  const clampedStdout = clamp(run.stdout)
-  const clampedStderr = clamp(stderr)
-  const clampedCompile = clamp(compileOutput)
+  const clamped = clampAll(run.stdout ?? '', stderr, compileOutput)
 
   return {
-    stdout: clampedStdout.text,
-    stderr: clampedStderr.text,
-    compileOutput: clampedCompile.text,
+    stdout: clamped.stdout,
+    stderr: clamped.stderr,
+    compileOutput: clamped.compileOutput,
     exitCode: nullableNumber(run.code),
     signal,
     cpuTime,
@@ -319,9 +404,6 @@ export async function execute(
     compileFailed,
     // One flag for all three streams: the student is told their output was cut,
     // and which stream it was is visible from the output itself.
-    truncated:
-      clampedStdout.truncated ||
-      clampedStderr.truncated ||
-      clampedCompile.truncated,
+    truncated: clamped.truncated,
   }
 }

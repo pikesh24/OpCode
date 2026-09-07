@@ -49,6 +49,48 @@ export interface AppliedLimits {
   runMemoryBytes: number
 }
 
+/**
+ * Why a job ended without producing a result.
+ *
+ * Distinct from `ExecutionOutcome`, and the difference is who is at fault. An
+ * outcome describes a program that RAN — it finished, or it hit one of the
+ * three limits, and either way the student has something to act on. These
+ * describe a job that never produced an answer at all, which is the system's
+ * problem and not the student's, and they are named separately so the UI can
+ * never blame a student's code for a queue that was busy.
+ */
+export type JobFailureReason =
+  | 'QUEUE_TIMEOUT'
+  | 'CANCELLED'
+  | 'SESSION_ENDED'
+  | 'BACKEND_UNAVAILABLE'
+
+/**
+ * One update about one job, delivered to its owner and to nobody else.
+ *
+ * ── What is deliberately absent ────────────────────────────────────────────
+ * There is no `participantId` and no `jobId` on this payload. The participant
+ * is implied by the room it is delivered to, and the server's job id never
+ * leaves the server at all — the client correlates on `runId`, which it minted
+ * itself and which the server echoes without ever reading. So there is no
+ * identifier here that a client could collect, guess, or replay at anything:
+ * knowing every field of somebody else's update would not let you name their
+ * job, because naming a job is not an operation this protocol has.
+ */
+export interface JobUpdate {
+  /** The client's own correlation token, echoed back untouched. */
+  runId: string
+  /** Which cell this run belongs to, so a client can route it to a cell. */
+  cellId: string
+  status: 'queued' | 'running' | 'done' | 'failed'
+  /** 1-based place in the queue. Present only on `queued`. */
+  position?: number
+  /** Present only on `done`. */
+  result?: ExecuteResponse
+  /** Present only on `failed`. */
+  reason?: JobFailureReason
+}
+
 /** What we return. Deliberately not Piston's shape. */
 export interface ExecuteResponse {
   stdout: string

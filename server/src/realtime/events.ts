@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { MAX_CELL_CODE_LENGTH } from '../session/notebook.js'
 import { actionSchema } from '../session/schema.js'
 
 /**
@@ -79,6 +80,49 @@ export const actionMessageSchema = z
  */
 export const emptyMessageSchema = z.object({}).strict().optional()
 
+/**
+ * A request to run a cell.
+ *
+ * ── The absences, again, and they are the same absences ───────────────────
+ * No `participantId`, no `sessionId`, no `language`, and — the new one worth
+ * naming — NO JOB ID. Whose job this becomes is the connection's identity;
+ * which runtime it uses is the session's stored language, exactly as the HTTP
+ * route has resolved it since phase 3a. A body that tries to smuggle any of
+ * them fails at `.strict()` rather than succeeding with the field dropped.
+ *
+ * `cellId` is here and is not a capability. It selects WITHIN this
+ * participant's own set of jobs, which was decided before the payload was read
+ * — the same relationship a cell id has to a document in `applyAction`. Cell
+ * ids are shared across every fork by design (see `forkDoc`), so treating one
+ * as a secret would be a mistake; nothing here does.
+ *
+ * `runId` is the client's own correlation token, validated as a UUID for the
+ * same reason `actionId` is: so a client cannot make the server echo an
+ * unbounded string to that participant's other tabs.
+ *
+ * `code` is bounded by the same constant the document enforces. A cell that
+ * could not be stored has no business being run, and vice versa.
+ */
+export const runSubmitSchema = z
+  .object({
+    runId: z.uuid(),
+    cellId: z.uuid(),
+    code: z.string().max(MAX_CELL_CODE_LENGTH),
+  })
+  .strict()
+
+/**
+ * A request to stop a run.
+ *
+ * TAKES A CELL, NOT A JOB. That is the whole of the ownership model for
+ * cancellation: the job is found from (this connection's participant, this
+ * cell), so there is no identifier on the wire that could name somebody else's
+ * work. A guessable job id would be a tampering surface — the participantId
+ * lesson from S7 — and the answer is the same one `ownDocument` gives, which is
+ * to make the dangerous parameter not exist.
+ */
+export const runCancelSchema = z.object({ cellId: z.uuid() }).strict()
+
 /** Why a message was refused. Sent back on `action:rejected`. */
 export type SocketRejection =
   | 'INVALID_MESSAGE'
@@ -89,3 +133,5 @@ export type SocketRejection =
   | 'DUPLICATE_CELL_ID'
   | 'DOC_FULL'
   | 'NOT_MOVABLE'
+  /** The submitter already has as many jobs pending as they may hold. */
+  | 'QUEUE_FULL'

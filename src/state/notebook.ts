@@ -24,15 +24,29 @@ export type NotebookAction =
   | { type: 'cell/delete'; id: string }
   | { type: 'cell/move'; id: string; direction: 'up' | 'down' }
   | { type: 'cell/edit'; id: string; code: string }
-  /** The three phases of an execution against the Piston-backed server. */
-  | { type: 'cell/runStarted'; id: string }
+  /**
+   * The phases of an execution.
+   *
+   * `cell/runSubmitted` is this client's own optimistic step, taken the instant
+   * Run is clicked. Everything after it is driven by the server: the queue
+   * decides whether the job waits, starts, finishes or is dropped, and this
+   * client only ever reports what it was told.
+   *
+   * Each carries the `runId` it belongs to, so an update for a superseded run
+   * cannot overwrite a newer one — the same correlation discipline the document
+   * path uses for `actionId`.
+   */
+  | { type: 'cell/runSubmitted'; id: string; runId: string }
+  | { type: 'cell/runQueued'; id: string; runId: string; position: number }
+  | { type: 'cell/runStarted'; id: string; runId?: string }
   | {
       type: 'cell/runFinished'
       id: string
+      runId?: string
       result: ExecutionResult
       outcome: ExecutionOutcome
     }
-  | { type: 'cell/runFailed'; id: string; message: string }
+  | { type: 'cell/runFailed'; id: string; runId?: string; message: string }
   | { type: 'cell/revert'; id: string }
   /**
    * A whole document from the server, replacing local state.
@@ -70,6 +84,30 @@ export function createCell(language: LanguageId, code?: string): Cell {
     originalCode: initial,
     status: 'idle',
   }
+}
+
+/**
+ * Whether this update still describes the run the cell is waiting on.
+ *
+ * THE STALE-UPDATE GUARD. Re-running a cell mints a fresh `runId`, and the
+ * server cancels the superseded job — but its `failed: CANCELLED` update is
+ * already in flight and arrives AFTER the new run's `queued`. Without this
+ * check that late message would knock a perfectly healthy new run back to
+ * `failed`, and the student would see their second attempt die for no visible
+ * reason.
+ *
+ * Same problem `inFlight`/`abort` solved for the old HTTP path, where a slow
+ * first response could land after a fast second one; the socket transport
+ * cannot cancel a message already sent, so the correlation token does the work
+ * instead.
+ *
+ * An update with no `runId` is accepted unconditionally, which is how a purely
+ * local failure (nothing to correlate against) still reaches the cell.
+ */
+function isCurrentRun(cell: Cell, id: string, runId: string | undefined): boolean {
+  if (cell.id !== id) return false
+  if (runId === undefined) return true
+  return cell.runId === runId
 }
 
 export function notebookReducer(
@@ -122,14 +160,53 @@ export function notebookReducer(
       }
     }
 
-    case 'cell/runStarted': {
+    /**
+     * This client asked for a run. The only optimistic step in the cycle.
+     *
+     * Shown as `queued` immediately rather than waiting for the server to say
+     * so, because the round trip is visible to a person and a button that does
+     * nothing for 200 ms reads as broken. The server's first real update
+     * replaces this with the truth — including, often, `running`, when a slot
+     * was free and the job never actually waited.
+     */
+    case 'cell/runSubmitted': {
       return {
         ...state,
         cells: state.cells.map((c) =>
           c.id === action.id
             ? {
                 ...c,
+                status: 'queued',
+                runId: action.runId,
+                queuePosition: undefined,
+                result: undefined,
+                errorMessage: undefined,
+              }
+            : c,
+        ),
+      }
+    }
+
+    case 'cell/runQueued': {
+      return {
+        ...state,
+        cells: state.cells.map((c) =>
+          isCurrentRun(c, action.id, action.runId)
+            ? { ...c, status: 'queued', queuePosition: action.position }
+            : c,
+        ),
+      }
+    }
+
+    case 'cell/runStarted': {
+      return {
+        ...state,
+        cells: state.cells.map((c) =>
+          isCurrentRun(c, action.id, action.runId)
+            ? {
+                ...c,
                 status: 'running',
+                queuePosition: undefined,
                 result: undefined,
                 errorMessage: undefined,
               }
@@ -142,7 +219,7 @@ export function notebookReducer(
       return {
         ...state,
         cells: state.cells.map((c) =>
-          c.id === action.id
+          isCurrentRun(c, action.id, action.runId)
             ? {
                 ...c,
                 // Every non-`ok` outcome is spelled the same as its cell
@@ -151,6 +228,8 @@ export function notebookReducer(
                 status: action.outcome === 'ok' ? 'done' : action.outcome,
                 result: action.result,
                 errorMessage: undefined,
+                queuePosition: undefined,
+                runId: undefined,
               }
             : c,
         ),
@@ -161,12 +240,14 @@ export function notebookReducer(
       return {
         ...state,
         cells: state.cells.map((c) =>
-          c.id === action.id
+          isCurrentRun(c, action.id, action.runId)
             ? {
                 ...c,
                 status: 'failed',
                 result: undefined,
                 errorMessage: action.message,
+                queuePosition: undefined,
+                runId: undefined,
               }
             : c,
         ),

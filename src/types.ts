@@ -22,6 +22,17 @@ export type ExecutionOutcome = 'ok' | 'timeout' | 'memoryLimit' | 'outputLimit'
  */
 export type CellStatus =
   | 'idle'
+  /**
+   * Accepted by the server and waiting for a slot. NEW IN PHASE 3B-II.
+   *
+   * Distinct from `running` because they are different facts and a student
+   * debugging a slow loop needs to know which one they are in: `queued` means
+   * other people are ahead of you, `running` means your code is executing and
+   * anything slow about it is yours. A single spinner covering both is the
+   * failure T9 warns about in another form — a UI that looks identical whether
+   * something is happening or not.
+   */
+  | 'queued'
   | 'running'
   | 'done'
   | 'timeout'
@@ -99,6 +110,26 @@ export interface Cell {
   result?: ExecutionResult
   /** Set only for `failed`. Our own copy, never a message from the server. */
   errorMessage?: string
+  /**
+   * Place in the execution queue, 1-based. Set only while `queued`.
+   *
+   * Shown so that waiting is legible rather than indistinguishable from being
+   * stuck. The server sends it only when it changes for this participant, so a
+   * number that stops moving means the class is genuinely busy — not that an
+   * update was lost.
+   */
+  queuePosition?: number
+  /**
+   * The run this cell is currently waiting on, minted here and echoed by the
+   * server.
+   *
+   * Its only job is to let this client ignore updates for a run it has already
+   * superseded: re-running a cell mints a new token, so a late update carrying
+   * the old one is dropped rather than overwriting the newer run's state. Same
+   * role `actionId` plays on the document path, and the same rule — the server
+   * decides nothing from it.
+   */
+  runId?: string
   /**
    * Text this browser had and the server replaced, kept so it can be offered
    * back.

@@ -3,6 +3,7 @@ import type { Server as HttpServer } from 'node:http'
 import { Server, type Socket } from 'socket.io'
 
 import { config } from '../config.js'
+import { cancelJob, dropSessionJobs, submitJob } from '../execution/jobs.js'
 import { subscribeToSessions, type SessionEvent } from '../session/events.js'
 import {
   applyAction,
@@ -13,6 +14,8 @@ import {
 import {
   actionMessageSchema,
   emptyMessageSchema,
+  runCancelSchema,
+  runSubmitSchema,
   type SocketRejection,
 } from './events.js'
 import {
@@ -24,6 +27,7 @@ import {
 } from './handshake.js'
 import {
   consumeActionBudget,
+  consumeExecuteBudget,
   consumeResyncBudget,
   startLimitSweeper,
 } from './limits.js'
@@ -163,8 +167,49 @@ function broadcast(io: Server, event: SessionEvent): void {
       return
     }
 
+    case 'job/update': {
+      /**
+       * THE ONLY PLACE AN EXECUTION RESULT IS SENT, and it has exactly one
+       * destination.
+       *
+       * `participantRoom` is every connection ONE person holds — two tabs, a
+       * reconnect, a phone beside a laptop. It is the same room the document
+       * echo uses and it is correct here for the same reason: a run belongs to
+       * a person, not to a connection, so the tab that clicked Run and its
+       * siblings all see the result.
+       *
+       * There is deliberately no second branch. The document case above has a
+       * `canonical` branch that fans out to the whole session, because the
+       * teacher's notebook is genuinely everybody's business; a program's
+       * output is not. Keeping run state off the document is what stops that
+       * fan-out from ever having a job payload in it — the S14 property holds
+       * here structurally, not because this handler remembers to be careful.
+       *
+       * `event.participantId` comes from the job, which took it from
+       * `identityOf(socket)` at submit time. It has never been readable from a
+       * payload at any point in its life.
+       */
+      io.to(participantRoom(event.participantId)).emit('run:update', event.update)
+      return
+    }
+
     case 'session/ended': {
       io.to(sessionRoom(event.sessionId)).emit('session:ended', {})
+      /**
+       * STEP 2A — the queue's own cleanup, and the reason Step 0 came first.
+       *
+       * Dropping here means a session that ends stops occupying execution
+       * slots. Before Step 0 this was reachable only from an EXPLICIT end,
+       * because expiry never published this event: an expired classroom's
+       * queued jobs would have kept their place, dispatched, consumed the
+       * concurrency the live classrooms were queueing for, and delivered output
+       * to sockets belonging to a session reaped hours earlier.
+       *
+       * Ordered before the disconnect so that the `failed` updates this
+       * produces are emitted while the sockets are still attached — a client
+       * learns its runs were abandoned rather than inferring it from silence.
+       */
+      dropSessionJobs(event.sessionId)
       /**
        * And then actually close them.
        *
@@ -229,6 +274,14 @@ function registerConnection(io: Server, socket: Socket): void {
 
   socket.on('roster:resync', (payload: unknown) => {
     void handleRosterResync(io, socket, payload)
+  })
+
+  socket.on('run:submit', (payload: unknown) => {
+    void handleRunSubmit(socket, payload)
+  })
+
+  socket.on('run:cancel', (payload: unknown) => {
+    handleRunCancel(socket, payload)
   })
 
   socket.on('disconnect', () => {
@@ -342,6 +395,93 @@ async function handleResync(socket: Socket, payload: unknown): Promise<void> {
     console.error('[realtime] resync failed:', err)
     reject(socket, null, 'SESSION_GONE')
   }
+}
+
+/**
+ * Runs a cell.
+ *
+ * The shape is deliberately the same as `handleAction`: parse strictly, take
+ * identity from the handshake, spend a budget, call the function that decides.
+ * There is no authorization branch here, because there is no authorization
+ * question the service has not already answered — submitting a job requires
+ * being a participant, which the handshake established, and nothing else.
+ *
+ * THE LANGUAGE IS READ FROM THE SESSION, never from the message. That is the
+ * phase-3a property (a student cannot run Python in a C++ lesson, A10) carried
+ * onto the new transport, and it is why this reaches for a snapshot rather than
+ * trusting anything in the payload.
+ */
+async function handleRunSubmit(socket: Socket, payload: unknown): Promise<void> {
+  const parsed = runSubmitSchema.safeParse(payload)
+  if (!parsed.success) {
+    // Refused, not ignored. A submit carrying `participantId`, `language` or a
+    // job id is told those are not its to set.
+    reject(socket, null, 'INVALID_MESSAGE')
+    return
+  }
+
+  const { sessionId, participantId } = identityOf(socket)
+  const { runId, cellId, code } = parsed.data
+
+  // Budget first, admission second — see `consumeExecuteBudget`.
+  if (!consumeExecuteBudget(sessionId, participantId)) {
+    reject(socket, runId, 'RATE_LIMITED')
+    return
+  }
+
+  touch(sessionId)
+
+  try {
+    const snapshot = await sessionSnapshot(sessionId, participantId)
+    if (!snapshot) {
+      reject(socket, runId, 'SESSION_GONE')
+      return
+    }
+
+    const result = submitJob({
+      sessionId,
+      participantId,
+      cellId,
+      code,
+      runId,
+      language: snapshot.language,
+    })
+
+    /**
+     * A refusal, and the client must NOT answer it with another submit.
+     *
+     * This is an ordinary limit rather than T9's special case. A resync is how
+     * a client RECOVERS, so throttling one strands an honest client with no way
+     * back; a run submit is not a recovery path, and a refused run leaves the
+     * client in a state it can see — the cell visibly did not run. What the two
+     * do share is the rule that came out of T9: a refusal is never answered
+     * with more traffic. Recovery here is a person clicking Run again.
+     */
+    if (!result.ok) reject(socket, runId, 'QUEUE_FULL')
+  } catch (err) {
+    console.error('[realtime] run submit failed:', err)
+    reject(socket, runId, 'SESSION_GONE')
+  }
+}
+
+/**
+ * Stops a run.
+ *
+ * Synchronous, and takes no snapshot, because there is nothing to look up: the
+ * job is found from this connection's participant plus the cell named in the
+ * message. A cancel for a cell this participant has no job for simply reports
+ * that nothing happened — which is the same answer they would get for a cell
+ * somebody else is running, because the lookup never leaves their own lane.
+ */
+function handleRunCancel(socket: Socket, payload: unknown): void {
+  const parsed = runCancelSchema.safeParse(payload)
+  if (!parsed.success) {
+    reject(socket, null, 'INVALID_MESSAGE')
+    return
+  }
+
+  const { sessionId, participantId } = identityOf(socket)
+  cancelJob(sessionId, participantId, parsed.data.cellId)
 }
 
 async function handleRosterResync(

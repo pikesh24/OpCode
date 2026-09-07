@@ -139,7 +139,7 @@ describe('MemorySessionStore', () => {
       store.list(),
       store.claimJoinCode('CODEZZZZ', 'a'),
       store.resolveJoinCode('CODEZZZZ'),
-      store.releaseJoinCode('CODEZZZZ'),
+      store.releaseJoinCode('CODEZZZZ', 'a'),
       store.putToken('hash', { sessionId: 'a', participantId: 'p' }),
       store.resolveToken('hash'),
       store.dropTokensForSession('a'),
@@ -258,10 +258,52 @@ describe('MemorySessionStore', () => {
 
     test('release puts a code back in circulation', async () => {
       await store.claimJoinCode('ABCD2345', 'session-1')
-      await store.releaseJoinCode('ABCD2345')
+      expect(await store.releaseJoinCode('ABCD2345', 'session-1')).toBe(true)
 
       expect(await store.resolveJoinCode('ABCD2345')).toBeNull()
       expect(await store.claimJoinCode('ABCD2345', 'session-2')).toBe(true)
+    })
+
+    /**
+     * THE ATTACK THE `sessionId` ARGUMENT EXISTS FOR, executed rather than
+     * reasoned about.
+     *
+     * `reap` can in principle run twice for one session. Under the old
+     * unconditional signature the second run deleted whatever claim sat under
+     * that code at that moment — and if a different classroom had claimed it in
+     * between, that classroom's students were routed nowhere while its code
+     * went back into circulation. It is the failure `claimJoinCode` is
+     * explicitly written to prevent, reached from the release side.
+     *
+     * So: session-1 releases, session-2 claims, session-1 releases AGAIN. The
+     * second release is the double reap, and it must not touch session-2.
+     */
+    test('a stale release cannot delete a code someone else has re-claimed', async () => {
+      await store.claimJoinCode('ABCD2345', 'session-1')
+      await store.releaseJoinCode('ABCD2345', 'session-1')
+      await store.claimJoinCode('ABCD2345', 'session-2')
+
+      // The double reap of session-1, arriving late.
+      expect(await store.releaseJoinCode('ABCD2345', 'session-1')).toBe(false)
+
+      // session-2 still owns its code and its students still arrive.
+      expect(await store.resolveJoinCode('ABCD2345')).toBe('session-2')
+    })
+
+    test('releasing a code that was never claimed reports it did nothing', async () => {
+      expect(await store.releaseJoinCode('NOPE2345', 'session-1')).toBe(false)
+    })
+
+    /**
+     * Idempotence, which is what lets a cleanup path be called twice without
+     * anyone having to prove it never is.
+     */
+    test('releasing twice is harmless when nobody re-claimed', async () => {
+      await store.claimJoinCode('ABCD2345', 'session-1')
+
+      expect(await store.releaseJoinCode('ABCD2345', 'session-1')).toBe(true)
+      expect(await store.releaseJoinCode('ABCD2345', 'session-1')).toBe(false)
+      expect(await store.resolveJoinCode('ABCD2345')).toBeNull()
     })
   })
 

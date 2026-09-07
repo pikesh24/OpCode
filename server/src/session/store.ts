@@ -190,8 +190,27 @@ export interface SessionStore {
   /** The session id this code opens, or null. Never a scan. */
   resolveJoinCode(code: string): Promise<string | null>
 
-  /** Puts a code back in circulation. Called when a session ends or expires. */
-  releaseJoinCode(code: string): Promise<void>
+  /**
+   * Puts a code back in circulation, but ONLY if it still belongs to this
+   * session. True if it was actually released.
+   *
+   * THE `sessionId` ARGUMENT IS THE GUARD, and it is not defensive tidiness.
+   * The previous signature deleted unconditionally, so a second reap of the
+   * same session deleted whatever claim sat under that code AT THAT MOMENT —
+   * including one a DIFFERENT classroom had claimed in between. That is exactly
+   * the "one teacher's students routed into a stranger's classroom" failure
+   * `claimJoinCode` above is written to prevent, approached from the release
+   * side, which was never guarded.
+   *
+   * Reclamation is now the sweeper's alone and runs inside the per-session
+   * write lock, so a double reap should be unreachable by construction. This
+   * guard is what makes that a property of the STORE rather than a property of
+   * one caller happening to be careful — and it is the shape Redis needs
+   * anyway, where an unguarded DEL is a lost race rather than a theoretical
+   * one. There it becomes a value-guarded delete: a Lua compare-and-delete,
+   * the same compare-and-set `claimJoinCode` gets as `SET NX`.
+   */
+  releaseJoinCode(code: string, sessionId: string): Promise<boolean>
 
   /** Indexes an issued token by its hash. The token itself never arrives here. */
   putToken(tokenHash: string, ref: TokenRef): Promise<void>

@@ -72,7 +72,9 @@ export const NotebookCell = memo(function NotebookCell({
 }: NotebookCellProps) {
   const forked = isForked(cell)
   const meta = LANGUAGES[language]
-  const running = cell.status === 'running'
+  // Both states disable Run for the same reason — this cell already has a job
+  // with the server — even though they say different things to the student.
+  const running = cell.status === 'running' || cell.status === 'queued'
 
   const handleChange = useCallback(
     (code: string) => actions.editCell(cell.id, code),

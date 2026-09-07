@@ -84,9 +84,21 @@ export class MemorySessionStore implements SessionStore {
     return Promise.resolve(this.#joinCodes.get(code) ?? null)
   }
 
-  releaseJoinCode(code: string): Promise<void> {
+  /**
+   * Compare-and-delete, in one step, for the same reason `claimJoinCode` is
+   * set-if-absent in one step: written as a read followed by a delete, this
+   * would be the wrong reference for the Redis implementation to copy, and that
+   * one really can lose the race between the two.
+   *
+   * Returning false rather than throwing when the code belongs to someone else.
+   * A release that finds a different owner has done its job — the code is in
+   * circulation and is not this session's to reclaim — and the caller is a
+   * cleanup path that must not be able to fail a reap.
+   */
+  releaseJoinCode(code: string, sessionId: string): Promise<boolean> {
+    if (this.#joinCodes.get(code) !== sessionId) return Promise.resolve(false)
     this.#joinCodes.delete(code)
-    return Promise.resolve()
+    return Promise.resolve(true)
   }
 
   putToken(tokenHash: string, ref: TokenRef): Promise<void> {

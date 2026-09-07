@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
 
-import { execute } from '../execution/piston.js'
+import { runThroughQueue } from '../execution/jobs.js'
 import { executeRequestSchema } from '../execution/schema.js'
 import { authOf, requireAuth } from '../middleware/auth.js'
 import {
@@ -66,11 +66,46 @@ executeRouter.post(
      * otherwise run Python in a C++ lesson, or probe which runtimes exist by
      * sending each id in turn.
      */
-    const { session } = authOf(res)
+    const { session, participant } = authOf(res)
 
     try {
-      const result = await execute(parsed.data.code, session.language)
-      res.json(result)
+      const result = await runThroughQueue(
+        session.id,
+        participant.id,
+        parsed.data.code,
+        session.language,
+      )
+
+      if (result.ok) {
+        res.json(result.response)
+        return
+      }
+
+      if (result.reason === 'QUEUE_FULL') {
+        res.status(429).json({
+          error: 'QUEUE_FULL',
+          message: 'You already have several runs waiting. Let those finish first.',
+        })
+        return
+      }
+
+      if (result.reason === 'QUEUE_TIMEOUT') {
+        res.status(503).json({
+          error: 'QUEUE_TIMEOUT',
+          message: 'The class is busy and this run was dropped. Try again.',
+        })
+        return
+      }
+
+      // CANCELLED and SESSION_ENDED both mean the job stopped for a reason the
+      // caller already knows about; BACKEND_UNAVAILABLE is Piston being down.
+      // All three become the generic 503 this route has always used, which is
+      // deliberately indistinguishable — the client is told it cannot run right
+      // now, and nothing about the upstream leaks outward.
+      res.status(503).json({
+        error: 'EXECUTION_UNAVAILABLE',
+        message: 'Code execution is temporarily unavailable. Please try again.',
+      })
     } catch (err) {
       next(err)
     }

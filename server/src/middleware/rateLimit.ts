@@ -118,6 +118,34 @@ export const ACTION_LIMIT_PER_SESSION = 3_000
  */
 export const RESYNC_LIMIT_PER_PARTICIPANT = 60
 
+/**
+ * The execution budgets, exported for the reason `ACTION_LIMIT_*` above was:
+ * PHASE 3B-II ADDS A SECOND TRANSPORT INTO EXECUTION.
+ *
+ * Runs used to arrive only over HTTP, where `express-rate-limit` counts them.
+ * They now also arrive as `run:submit` over a socket, which never touches
+ * Express middleware — so left alone, the socket path would have been a bypass
+ * of the execute limit exactly as it would have been of the action limit, and
+ * this comment block would have gone on describing twenty runs a minute while a
+ * student using sockets had no execution budget at all.
+ *
+ * The NUMBERS ARE UNCHANGED. They are only being named. Twenty per participant
+ * and three hundred per session are the phase-3a figures with the phase-3a
+ * arguments (below); moving them out of the limiter literals is what lets
+ * `realtime/limits.ts` consume the same values rather than a second copy, and
+ * what lets a test drive both transports to the same threshold.
+ *
+ * Note what this is NOT. It is not the concurrency cap. These bound how often a
+ * person may ASK for a run; `MAX_CONCURRENT_JOBS` bounds how many runs exist at
+ * once, which is a different question with a different answer — a class can sit
+ * comfortably inside every budget here and still ask for sixty simultaneous
+ * jobs. The rate limit is fairness and abuse resistance; the queue is the
+ * resource ceiling. Neither substitutes for the other.
+ */
+export const EXECUTE_LIMIT_WINDOW_MS = MINUTE
+export const EXECUTE_LIMIT_PER_PARTICIPANT = 20
+export const EXECUTE_LIMIT_PER_SESSION = 300
+
 /** One shape for every limiter, so a 429 is a 429 everywhere. */
 function limitResponse(message: string) {
   return { error: 'RATE_LIMITED', message }
@@ -224,8 +252,8 @@ export const sessionActionRateLimit = rateLimit({
  * of twenty rather than sharing one.
  */
 export const executeParticipantRateLimit = rateLimit({
-  windowMs: MINUTE,
-  limit: 20,
+  windowMs: EXECUTE_LIMIT_WINDOW_MS,
+  limit: EXECUTE_LIMIT_PER_PARTICIPANT,
   keyGenerator: participantKey,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
@@ -239,8 +267,8 @@ export const executeParticipantRateLimit = rateLimit({
  * The gap between those two numbers is exactly the abuse this tier catches.
  */
 export const executeSessionRateLimit = rateLimit({
-  windowMs: MINUTE,
-  limit: 300,
+  windowMs: EXECUTE_LIMIT_WINDOW_MS,
+  limit: EXECUTE_LIMIT_PER_SESSION,
   keyGenerator: sessionKey,
   standardHeaders: 'draft-7',
   legacyHeaders: false,

@@ -2,6 +2,9 @@ import {
   ACTION_LIMIT_PER_PARTICIPANT,
   ACTION_LIMIT_PER_SESSION,
   ACTION_LIMIT_WINDOW_MS,
+  EXECUTE_LIMIT_PER_PARTICIPANT,
+  EXECUTE_LIMIT_PER_SESSION,
+  EXECUTE_LIMIT_WINDOW_MS,
   RESYNC_LIMIT_PER_PARTICIPANT,
 } from '../middleware/rateLimit.js'
 
@@ -108,13 +111,74 @@ export function consumeActionBudget(
  * several megabytes, and a ratio like that with no ceiling is a denial of
  * service anyone in the classroom can run by accident.
  */
-export function consumeResyncBudget(participantId: string, now = Date.now()): boolean {
+export function consumeResyncBudget(
+  participantId: string,
+  now = Date.now(),
+): boolean {
   return consume(
     `resync:participant:${participantId}`,
     RESYNC_LIMIT_PER_PARTICIPANT,
     ACTION_LIMIT_WINDOW_MS,
     now,
   )
+}
+
+/**
+ * The execution budget, in the same two tiers and the same order as the execute
+ * route mounts them.
+ *
+ * Phase 3b-ii's whole risk here is that execution acquires a second transport.
+ * `run:submit` never reaches `executeParticipantRateLimit`, so without this a
+ * student running code over a socket would have had NO execute budget while the
+ * HTTP route went on enforcing twenty a minute — a new transport that is a
+ * bypass of an existing control, which is the mistake this file was created to
+ * stop making the first time.
+ *
+ * CONSUMED BEFORE QUEUE ADMISSION, on both transports. The ordering is not
+ * cosmetic: "you are running too often" and "the class is busy" are different
+ * facts about different things, and a student who is genuinely over their own
+ * budget should be told that rather than being told the queue is full because
+ * their twentieth submission happened to arrive when it was.
+ *
+ * ── THE SAME NUMBER, BUT NOT THE SAME COUNTER ──────────────────────────────
+ * Worth stating plainly, because "both transports enforce the same limit" is
+ * true and is easily misread as more than it says. `express-rate-limit` keeps
+ * its own store and this file keeps its own Map, so the THRESHOLD is shared
+ * (one constant, two consumers, `queue-limits.test.ts` driving both) while the
+ * BUDGET is not. A client that deliberately alternates transports gets twenty
+ * runs a minute on each: forty in total.
+ *
+ * The same is already true of the action budget (240 + 240) as of 3b-i. It
+ * matters less than it looks for the reason `rateLimit.ts` gives about the
+ * per-participant tier generally — it is fairness, not abuse resistance — and
+ * because the control that actually bounds resource use is
+ * `MAX_CONCURRENT_JOBS`, which is enforced at ONE point that both transports
+ * pass through. Rate decides how often someone may ask; the queue decides how
+ * much can be happening, and only the second one is a ceiling on the host.
+ *
+ * Making it one bucket means moving the execute budget out of Express
+ * middleware and into the chokepoint both transports already call. That is the
+ * right shape and it reaches back into Phase 3a's limiter surface, so it is
+ * recorded rather than done.
+ */
+export function consumeExecuteBudget(
+  sessionId: string,
+  participantId: string,
+  now = Date.now(),
+): boolean {
+  const perParticipant = consume(
+    `execute:participant:${participantId}`,
+    EXECUTE_LIMIT_PER_PARTICIPANT,
+    EXECUTE_LIMIT_WINDOW_MS,
+    now,
+  )
+  const perSession = consume(
+    `execute:session:${sessionId}`,
+    EXECUTE_LIMIT_PER_SESSION,
+    EXECUTE_LIMIT_WINDOW_MS,
+    now,
+  )
+  return perParticipant && perSession
 }
 
 /**
