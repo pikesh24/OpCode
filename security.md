@@ -331,7 +331,7 @@ Measured at **one** extra request rather than eight thousand, because the coales
 
 The fix is structural rather than a third reason code. A resync now requires that the refused `actionId` was in `pending`, the set of document mutations this client is awaiting an echo for. A run's `runId` is never in that set, so **every future run-only refusal is handled correctly without anyone remembering to add it** — which is the property the reason-code list did not have.
 
-**The old regression test could not have caught it.** It asserted that the *rejection count* stops climbing, and a resync produces a snapshot rather than a rejection, so the assertion passed while the defect was live. The test now counts every message the tab sends. **Count what leaves the client, not what comes back to it** — the general form is under **A green result for the wrong reason**, where this is one of three instances.
+**The old regression test could not have caught it.** It asserted that the *rejection count* stops climbing, and a resync produces a snapshot rather than a rejection, so the assertion passed while the defect was live. The test now counts every message the tab sends. **Count what leaves the client, not what comes back to it** — the general form is under **A green result for the wrong reason**, where this is one of four instances.
 
 ---
 
@@ -341,22 +341,25 @@ Mitigations are confirmed by executing the attacks, not by reading the code. The
 
 ### A green result for the wrong reason
 
-**This has now happened three times, in three different tools, and it is the single most dangerous failure mode in this document.** Naming it once is better than re-deriving the lesson at each site, so the three instances are collected here and referenced from where they occurred.
+**This has now happened four times, in four different tools, and it is the single most dangerous failure mode in this document.** Naming it once is better than re-deriving the lesson at each site, so the four instances are collected here and referenced from where they occurred.
 
 | # | What reported success | Why it was wrong | What it should have measured |
 |---|---|---|---|
 | S14 | A student observed no cross-participant events | The attacking edits carried cell ids read from a `data-cell-id` DOM attribute **that does not exist**, so Zod rejected both. Nothing was ever attempted | Whether the attack was *accepted* — the corrected snippets log accept/reject explicitly |
 | Q13 | `student-sync.test.ts` asserted the rejection count stopped climbing | The client answered a refusal by fetching something **else** — a whole document. That emits traffic without producing another rejection, so a rejection-only assertion reads green while the defect is live | Every message the tab *sends*: count what leaves the client, not what comes back to it |
 | Q3 | A shell health check printed `UP` for Piston | `curl -s … \| head -c 120 && echo UP` — `curl` exits 0 on an empty body, so `&&` fired against a dead container. The first Q3 run reported "30/30 served, peak concurrency 8" with **every job having failed** | Something only a live service can produce — `preflight.ts` checks `runtimes.length`, and would not have made this mistake |
+| LAN | The entire suite — unit, browser and bundle — passed | Every id the client mints (cell, action, run — four call sites) came from `crypto.randomUUID()`, which is a **secure-context API**: present on `https://` and on `http://localhost`, absent on any other plain-http origin. On `http://192.168.1.5:5173` the first click of Add cell threw before `dispatch` ran, and so did every edit, run and delete. The suite runs against localhost, the one insecure origin the browser exempts, so it cannot observe this class of defect at all | The app on the origin it will actually be served from. Found by opening it from a second laptop over wifi, not by any test |
 
-The three share one structure: **an assertion that is satisfied by the absence of evidence rather than by the presence of a negative result.** A refused attack, a wrong-shaped probe, and a dead dependency all produce silence, and silence is what a passing test looks like.
+The first three share one structure: **an assertion that is satisfied by the absence of evidence rather than by the presence of a negative result.** A refused attack, a wrong-shaped probe, and a dead dependency all produce silence, and silence is what a passing test looks like.
+
+The fourth is a different shape and is worth keeping apart from them. Nothing in it was silent — the code threw loudly — but **it threw only on an origin the tests never run on.** A test against localhost cannot observe a defect that exists only off localhost, no matter how it is asserted, because the environment it runs in is precisely the one where the defect does not exist. The rules below do not help with it; only running the application from the origin it will be served from does. The fix is `src/lib/uuid.ts`, which falls back to a v4 assembled from `crypto.getRandomValues` (not context-gated), and it should be assumed that any other secure-context API — `navigator.clipboard`, `SubtleCrypto`, service workers — carries the same trap until checked.
 
 Two rules come out of it, and they are cheap enough that there is no excuse for skipping either:
 
 1. **Every negative test must first prove the positive.** Before asserting that Alice received nothing, prove Bob's run actually happened — Q4's snippet refuses to report a result unless Bob's marker is in his own stdout, and Q5 reads the student's *code* back over HTTP in the same run precisely so that a broken fixture cannot look like a working denial.
 2. **Instrument the channel the defect would travel down**, not the nearest convenient one. Q13's fix is the sharpest example: the rejection count and the outbound message count look equally reasonable until you ask which one a retry loop would actually move.
 
-Two of the three were caught by a human noticing a number that looked too clean. That is not a control, and it is why the corrected snippets in this document log their own preconditions.
+Three of the four were caught by a human noticing a number that looked too clean, or a button that did nothing. That is not a control, and it is why the corrected snippets in this document log their own preconditions.
 
 ### Phase 2 — execution sandbox
 
@@ -552,7 +555,7 @@ The execution queue adds four server suites:
 | Session expiry against live sockets | ✅ **Fixed and covered in Phase 3** by `expiry-reclamation.test.ts`, using an injected instant. Still **not verified by hand** at a real four-hour TTL — the suite moves the sweeper's decision point rather than the clock, so a genuinely idle four-hour classroom with a live socket remains untested. |
 | Execution output confined to its owner | ✅ **Verified in Phase 3** against a fellow student (Q4, Q8) and against the teacher (Q5). Q5 confirms the converse in the same run — the teacher *can* read that student's code, HTTP 200 — so the asymmetry is an observed decision rather than an untested claim. |
 | Queue fairness under a real class | ✅ **Measured in Q3** — 30 and then 59 real participants competing for slots, no starvation, cap held at exactly 8 throughout. The adversarial case — one participant flooding while the rest wait (Q1, Q2) — is still covered only deterministically, in `queue-fairness.test.ts`. |
-| Rescue buffer against a real network drop | Partially. The offline path is exercised in a browser by dropping the socket programmatically. A sleeping laptop, a captive portal and a buffering proxy are untested. |
+| Rescue buffer against a real network drop | ✅ **Verified on a real wifi drop** across two laptops — typed text survived the drop-and-restore, and a sleeping laptop (lid closed 30 s) reconnected and resynced correctly. A captive portal, a buffering proxy and a long-polling-only path remain untested. See **Known limitations**. |
 | Concurrent write ordering under a shared store | Not exercised. Per-session serialisation is in place and correct within one process; the Redis compare-and-set it is designed to become has not been written, so the property it protects has only been reasoned about, not tested under real contention. |
 | Aggregate concurrency | ✅ **Measured in Q3**, closing the oldest outstanding item in this document. The cap holds exactly; memory came in far under the arithmetic; and the measurement found a defect the arithmetic could not have — a full class compiling at once loses its tail to `QUEUE_TIMEOUT`. See T2 and **Known limitations**. Still one machine, one program shape, and no network between clients and server, so the numbers are a measurement of this host rather than of the design. |
 
@@ -635,7 +638,15 @@ Two Phase 2 bugs are worth recording here even though neither is a threat mitiga
 
 - **Real-time sync is single-instance, like everything else.** The event bus is an in-process callback registry, so two server instances would broadcast only to their own connections. This widens the existing in-memory-store limitation from "sessions do not work across instances" to "sessions and sync do not work across instances". The bus is the seam where Redis pub/sub lands, and the call sites do not change shape when it does.
 
-- **Nothing has been tested under real network conditions, contention, or scale.** Reconnection is exercised by killing a socket programmatically — no sleeping laptop, captive portal, buffering proxy, or long-polling-only path. Per-session write serialisation remains correct within one process and untested under genuine concurrent load; sockets added a second door to the same untested corridor rather than testing it. And nothing has been run with sixty connected participants, so the fan-out cost of a canonical broadcast times sixty per teacher keystroke-flush is arithmetic, not a measurement.
+- **Real network conditions: partially tested. Contention and scale: not.** Until this point reconnection had only been exercised by killing a socket programmatically. It has now been run across two laptops on real wifi, with Python, and four things held:
+  - A laptop put to sleep (lid closed, 30 s) reconnects and resyncs correctly on wake.
+  - A genuine wifi drop-and-restore preserves typed text via the rescue buffer (S10's offline path, for the first time under a real disconnect rather than a simulated one).
+  - Concurrent runs submitted from both participants queue without issue.
+  - Ending the session drops the student cleanly.
+
+  What that run also found was not a network defect at all — see the **LAN** row under **A green result for the wrong reason**: the app was broken on any non-localhost HTTP origin and no test could have said so.
+
+  Still untested: a captive portal, a buffering proxy, and a long-polling-only path. Per-session write serialisation remains correct within one process and untested under genuine concurrent load; sockets added a second door to the same untested corridor rather than testing it. And nothing has been run with sixty connected participants, so the fan-out cost of a canonical broadcast times sixty per teacher keystroke-flush is arithmetic, not a measurement.
 
 - **The security principal is a participant, not a connection — and the socket transport kept it that way.** One participant can hold several connections: two tabs, a reconnect, a phone alongside a laptop. Any transport must resolve a connection to a participant once at handshake and key every authorization decision on that participant. Binding checks to a socket object would re-derive identity per transport rather than looking it up, which is how an HTTP path and a socket path come to disagree about who somebody is. Recorded explicitly because the Phase 2 text for T3 said "the acting socket", and an inherited sentence is exactly how a wrong unit gets built. **This is now implemented and verified** — see T3 and S1–S15 — and is kept here as the standing constraint for every future transport rather than as an outstanding decision.
 - **Validation errors do not name the offending field.** A malformed action returns `Invalid input: expected string, received undefined` with no path, because `z.flattenError` is applied at the top level and issues nested inside `action` collapse onto that one key. Unrecognised keys *are* named, which is the case that matters for smuggled authority; missing and mistyped ones are not. This is a debugging-ergonomics gap rather than a security one — the action schema is public, so naming the field would leak nothing — and it is recorded rather than changed because the fix means returning full issue paths, which is a change to the response contract and not a Phase 3 change.
