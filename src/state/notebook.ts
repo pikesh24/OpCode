@@ -1,4 +1,5 @@
 import { LANGUAGES } from '@/lib/languages'
+import { uuid } from '@/lib/uuid'
 import type {
   Cell,
   ExecutionOutcome,
@@ -79,7 +80,7 @@ export type NotebookAction =
 export function createCell(language: LanguageId, code?: string): Cell {
   const initial = code ?? LANGUAGES[language].starter
   return {
-    id: crypto.randomUUID(),
+    id: uuid(),
     code: initial,
     originalCode: initial,
     status: 'idle',

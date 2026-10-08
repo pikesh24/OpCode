@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, type Dispatch } fr
 import type { RunUpdate } from '@/lib/realtime'
 import type { RealtimeClient } from '@/lib/realtime'
 import type { ServerAction, ServerNotebook } from '@/lib/session-api'
+import { uuid } from '@/lib/uuid'
 import type { Cell, LanguageId, NotebookState } from '@/types'
 import {
   createCell,
@@ -220,7 +221,7 @@ export function useNotebook(
    */
   const sync = useCallback((action: ServerAction) => {
     const client = realtimeRef.current
-    const actionId = crypto.randomUUID()
+    const actionId = uuid()
 
     // Remembered BEFORE the emit: the echo can in principle be delivered
     // before this line runs otherwise, and an echo that arrives before its own
@@ -649,7 +650,7 @@ export function useNotebook(
         // see results for text the server never received.
         flushEdit(id, code)
 
-        const runId = crypto.randomUUID()
+        const runId = uuid()
 
         /**
          * Optimistically `queued`, before the server has said anything.

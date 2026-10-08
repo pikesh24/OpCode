@@ -19,6 +19,7 @@ import {
   sessionIdFromUrl,
   writeCredential,
 } from '@/lib/session-token'
+import { uuid } from '@/lib/uuid'
 import type { LanguageId } from '@/types'
 
 /**
@@ -83,7 +84,7 @@ async function seed(
     for (const code of [LANGUAGES[language].starter, '']) {
       const result = await sendAction(sessionId, handshake.token, {
         type: 'cell/insert',
-        cell: { id: crypto.randomUUID(), code },
+        cell: { id: uuid(), code },
         afterId: null,
       })
       notebook = result.notebook
