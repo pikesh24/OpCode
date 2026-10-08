@@ -1,5 +1,20 @@
-import 'dotenv/config'
+import { fileURLToPath } from 'node:url'
+
+import dotenv from 'dotenv'
 import { z } from 'zod'
+
+/**
+ * `server/.env`, located from this file rather than from the working directory.
+ *
+ * `dotenv/config` reads `.env` from `process.cwd()`, so the same server started
+ * from the repo root instead of `server/` found no file, raised no error, and
+ * quietly took every default below — a LAN test then saw
+ * `Access-Control-Allow-Origin: http://localhost:5173` with the right value
+ * sitting in `server/.env`. `../.env` holds from both `src/` and `dist/`. A
+ * missing file is still not an error: a deployment injects real environment
+ * variables, and those win over the file either way.
+ */
+dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)) })
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE

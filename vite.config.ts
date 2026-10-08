@@ -18,6 +18,14 @@ export default defineConfig(({ command }) => ({
   define: {
     __OPCODE_DEVTOOLS__: JSON.stringify(command === 'serve'),
   },
+  /**
+   * Env files are read from beside this config, not from the working
+   * directory. Vite's default `envDir` is `root`, which defaults to `cwd`, so a
+   * dev server launched from anywhere else found no `.env.local` and every API
+   * call fell back to `http://localhost:4000` — correct on this machine, and
+   * wrong on every other laptop on the LAN.
+   */
+  envDir: import.meta.dirname,
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {

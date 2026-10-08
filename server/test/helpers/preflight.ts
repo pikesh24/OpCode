@@ -1,4 +1,10 @@
-import 'dotenv/config'
+import { fileURLToPath } from 'node:url'
+
+import dotenv from 'dotenv'
+
+// `server/.env`, located from this file rather than from the working directory
+// — the same reasoning, and the same failure if it is not, as `src/config.ts`.
+dotenv.config({ path: fileURLToPath(new URL('../../.env', import.meta.url)) })
 
 /**
  * Distinguishes "this environment cannot run these tests" from "these tests
