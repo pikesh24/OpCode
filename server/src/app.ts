@@ -9,7 +9,11 @@ import { sessionsRouter } from './routes/sessions.js'
 /**
  * Builds the app but does not listen — phase 3b needs the raw http.Server to
  * attach Socket.IO to, which is impossible if listen() is buried in here.
- * Phase 4's Ollama proxy mounts as one more router below.
+ *
+ * The AI tutor deliberately has NO route here. It is reachable over the socket
+ * only, so there is one door to put its limits on rather than two to keep in
+ * agreement — the execute budget is still two counters because of exactly that.
+ * `tutor-socket.test.ts` asserts the HTTP paths 404.
  */
 export function createApp() {
   const app = express()

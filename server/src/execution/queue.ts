@@ -40,8 +40,18 @@ import type { ExecuteResponse, JobFailureReason } from './schema.js'
  * slots the moment the queue drained.
  */
 
-/** A job as the caller describes it. Identity is already resolved. */
-export interface JobRequest {
+/**
+ * The part of a job the queue reads: whose it is, which cell, and the client's
+ * correlation token. Everything else is the PAYLOAD — carried, never
+ * interpreted, handed back to the runner.
+ *
+ * Generic because a second consumer arrived in Phase 4: the AI tutor is a
+ * scarcer resource than execution (one slot, ~30 s a reply) with exactly the
+ * same scheduling problem. Reusing this file rather than writing a second
+ * queue means fairness, per-cell replace, the wait ceiling and session cleanup
+ * are the ones already tested and attacked here, not new copies of them.
+ */
+export interface JobBase {
   sessionId: string
   participantId: string
   /**
@@ -54,7 +64,6 @@ export interface JobRequest {
    * is derived from one on its own.
    */
   cellId: string
-  code: string
   /**
    * The client's correlation token, echoed on every event this job produces and
    * NEVER READ. Same contract as `actionId` on the document path: it exists so
@@ -62,6 +71,11 @@ export interface JobRequest {
    * decision of any kind from it.
    */
   runId: string
+}
+
+/** What an EXECUTION job carries. The default payload, for the original consumer. */
+export interface ExecPayload {
+  code: string
   /**
    * Which runtime to use. CARRIED, NEVER INTERPRETED — nothing in this file
    * branches on it; it is handed straight back to the runner.
@@ -77,8 +91,11 @@ export interface JobRequest {
   language: LanguageId
 }
 
+/** A job as the caller describes it. Identity is already resolved. */
+export type JobRequest<P extends object = ExecPayload> = JobBase & P
+
 /** A job the queue has accepted. `jobId` is server-minted and never leaves. */
-export interface Job extends JobRequest {
+export type Job<P extends object = ExecPayload> = JobRequest<P> & {
   jobId: string
   enqueuedAt: number
 }
@@ -97,27 +114,27 @@ export type SubmitResult =
  * than one participant's work, so there is no shape a session-wide fan-out
  * could even be written against.
  */
-export type QueueEvent =
-  | { type: 'queued'; job: Job; position: number }
-  | { type: 'started'; job: Job }
-  | { type: 'finished'; job: Job; result: ExecuteResponse }
-  | { type: 'failed'; job: Job; reason: JobFailureReason }
+export type QueueEvent<P extends object = ExecPayload, R = ExecuteResponse> =
+  | { type: 'queued'; job: Job<P>; position: number }
+  | { type: 'started'; job: Job<P> }
+  | { type: 'finished'; job: Job<P>; result: R }
+  | { type: 'failed'; job: Job<P>; reason: JobFailureReason }
 
-export interface QueueOptions {
+export interface QueueOptions<P extends object = ExecPayload, R = ExecuteResponse> {
   maxConcurrent: number
   maxQueuedPerParticipant: number
   maxQueueWaitMs: number
   /** Runs one job. Injected so the queue can be tested without Piston. */
-  run: (job: Job, signal: AbortSignal) => Promise<ExecuteResponse>
+  run: (job: Job<P>, signal: AbortSignal) => Promise<R>
   /** Where events go. Called synchronously; must never throw. */
-  emit: (event: QueueEvent) => void
+  emit: (event: QueueEvent<P, R>) => void
   /** Mints a job id. Injected only so tests can make ids predictable. */
   newJobId: () => string
   now?: () => number
 }
 
-interface RunningJob {
-  job: Job
+interface RunningJob<P extends object> {
+  job: Job<P>
   controller: AbortController
 }
 
@@ -134,8 +151,8 @@ type LaneKey = string
 const laneKey = (sessionId: string, participantId: string): LaneKey =>
   `${sessionId}:${participantId}`
 
-export interface ExecutionQueue {
-  submit: (request: JobRequest) => SubmitResult
+export interface ExecutionQueue<P extends object = ExecPayload> {
+  submit: (request: JobRequest<P>) => SubmitResult
   /**
    * Stops this participant's job for this cell, running or waiting.
    *
@@ -152,7 +169,9 @@ export interface ExecutionQueue {
   reset: () => void
 }
 
-export function createQueue(options: QueueOptions): ExecutionQueue {
+export function createQueue<P extends object = ExecPayload, R = ExecuteResponse>(
+  options: QueueOptions<P, R>,
+): ExecutionQueue<P> {
   const {
     maxConcurrent,
     maxQueuedPerParticipant,
@@ -182,7 +201,7 @@ export function createQueue(options: QueueOptions): ExecutionQueue {
    * order.
    */
   interface Lane {
-    jobs: Job[]
+    jobs: Job<P>[]
     /** The tick at which this lane last had a job dispatched. 0 = never. */
     lastServed: number
     /** Creation order, breaking ties between lanes that are equally overdue. */
@@ -193,7 +212,7 @@ export function createQueue(options: QueueOptions): ExecutionQueue {
   let tick = 0
   let created = 0
   /** jobId -> in-flight work. */
-  const running = new Map<string, RunningJob>()
+  const running = new Map<string, RunningJob<P>>()
   /** laneKey -> jobId, enforcing one running job per participant. */
   const runningByLane = new Map<LaneKey, string>()
   /**
@@ -252,7 +271,7 @@ export function createQueue(options: QueueOptions): ExecutionQueue {
     )
   }
 
-  function fail(job: Job, reason: JobFailureReason): void {
+  function fail(job: Job<P>, reason: JobFailureReason): void {
     reportedPositions.delete(job.jobId)
     emit({ type: 'failed', job, reason })
   }
@@ -288,7 +307,7 @@ export function createQueue(options: QueueOptions): ExecutionQueue {
    * fairness mechanism: a lane cannot be served twice while another lane with
    * work is waiting, however many jobs it has queued.
    */
-  function takeNext(): Job | null {
+  function takeNext(): Job<P> | null {
     let chosen: Lane | null = null
 
     for (const [key, entry] of lanes) {
@@ -312,7 +331,7 @@ export function createQueue(options: QueueOptions): ExecutionQueue {
     return chosen.jobs.shift()!
   }
 
-  function start(job: Job): void {
+  function start(job: Job<P>): void {
     const key = laneKey(job.sessionId, job.participantId)
     const controller = new AbortController()
 
@@ -387,10 +406,13 @@ export function createQueue(options: QueueOptions): ExecutionQueue {
       const waitingAt = findWaiting(key, request.cellId)
       if (waitingAt !== -1) {
         const existing = entry.jobs[waitingAt]!
-        const replaced: Job = {
+        // The whole new payload, over the old — same jobId, same place. The
+        // identity fields in `request` are identical by construction: the lane
+        // was found from them.
+        const replaced: Job<P> = {
           ...existing,
-          code: request.code,
-          runId: request.runId,
+          ...request,
+          jobId: existing.jobId,
           enqueuedAt: at,
         }
         entry.jobs[waitingAt] = replaced
@@ -417,7 +439,7 @@ export function createQueue(options: QueueOptions): ExecutionQueue {
         return { ok: false, reason: 'QUEUE_FULL' }
       }
 
-      const job: Job = {
+      const job: Job<P> = {
         ...request,
         jobId: newJobId(),
         enqueuedAt: at,
@@ -496,7 +518,7 @@ export function createQueue(options: QueueOptions): ExecutionQueue {
    */
   function cancelRunning(
     key: LaneKey,
-    entry: RunningJob,
+    entry: RunningJob<P>,
     reason: JobFailureReason = 'CANCELLED',
   ): void {
     running.delete(entry.job.jobId)

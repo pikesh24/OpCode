@@ -96,6 +96,20 @@ export interface RunUpdate {
   reason?: JobFailureReason
 }
 
+/**
+ * One update about THIS participant's tutor ask. Mirrors the server's
+ * `TutorUpdate`. `reply` is plain text and is rendered as a React text child —
+ * it is model output shaped by student input, so it is untrusted (T5).
+ */
+export interface TutorUpdate {
+  askId: string | null
+  cellId: string | null
+  status: 'queued' | 'thinking' | 'done' | 'failed'
+  position?: number
+  reply?: string
+  reason?: string
+}
+
 /** Every event this client listens for. Named so a typo is a compile error. */
 export interface ServerEvents {
   'notebook:changed': NotebookChanged
@@ -107,6 +121,7 @@ export interface ServerEvents {
   'session:ended': Record<string, never>
   'action:rejected': ActionRejected
   'run:update': RunUpdate
+  'tutor:update': TutorUpdate
 }
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'refused'
@@ -134,6 +149,10 @@ export interface RealtimeClient {
   submitRun: (runId: string, cellId: string, code: string) => boolean
   /** Asks for this participant's run of a cell to stop. */
   cancelRun: (cellId: string) => void
+  /** Asks the tutor about one of this participant's cells. False when offline. */
+  askTutor: (askId: string, cellId: string, question: string, output: string | null) => boolean
+  /** Stops this participant's tutor ask, if any. */
+  cancelTutor: () => void
   /**
    * Asks for a full snapshot of both documents.
    *
@@ -486,6 +505,26 @@ export function createRealtime(session: {
     cancelRun: (cellId) => {
       if (!socket.connected) return
       socket.emit('run:cancel', { cellId })
+    },
+
+    /**
+     * Asks the tutor. Sends a cell id, never the code: the server reads the
+     * student's code from their own fork, so this client cannot show the model
+     * anything it does not own. Nothing is queued while offline, and nothing is
+     * ever re-sent on a refusal — see `useTutor`.
+     */
+    askTutor: (askId, cellId, question, output) => {
+      if (!socket.connected) return false
+      socket.emit(
+        'tutor:ask',
+        output === null ? { askId, cellId, question } : { askId, cellId, question, output },
+      )
+      return true
+    },
+
+    cancelTutor: () => {
+      if (!socket.connected) return
+      socket.emit('tutor:cancel')
     },
 
     resync: requestResync,

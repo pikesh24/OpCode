@@ -237,9 +237,12 @@ export class Browser {
     const outcome = await this.evaluate<string>(`(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return 'MISSING';
-      const setter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype, 'value',
-      ).set;
+      // The element's OWN prototype: the input setter throws "Illegal
+      // invocation" on a <textarea>.
+      const proto = el instanceof HTMLTextAreaElement
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
       setter.call(el, ${JSON.stringify(value)});
       el.dispatchEvent(new Event('input', { bubbles: true }));
       return 'ok';

@@ -2,6 +2,10 @@ import { z } from 'zod'
 
 import { MAX_CELL_CODE_LENGTH } from '../session/notebook.js'
 import { actionSchema } from '../session/schema.js'
+import {
+  MAX_TUTOR_OUTPUT_LENGTH,
+  MAX_TUTOR_QUESTION_LENGTH,
+} from '../tutor/config.js'
 
 /**
  * Every inbound socket message, validated with exactly the discipline the HTTP
@@ -122,6 +126,30 @@ export const runSubmitSchema = z
  * to make the dangerous parameter not exist.
  */
 export const runCancelSchema = z.object({ cellId: z.uuid() }).strict()
+
+/**
+ * A question for the tutor.
+ *
+ * ── The absences, which are the T6 trust boundary ──────────────────────────
+ * No `code`: the server reads the student's code from their own fork by
+ * `cellId`, so a client cannot show the model code it does not own. No
+ * `system`, `messages`, `history`, `model`, `options` or `attempt`: the rules,
+ * the model and its settings are server constants, and there is no history —
+ * one question at a time — so there are no earlier "tutor replies" for a client
+ * to forge. `.strict()` refuses each of them rather than dropping it (P5).
+ *
+ * `output` is the student's own last program output, sent only if they chose
+ * to include it. It is their text, at the same trust level as the question:
+ * forging it gains nothing that typing it into the question would not.
+ */
+export const tutorAskSchema = z
+  .object({
+    askId: z.uuid(),
+    cellId: z.uuid(),
+    question: z.string().max(MAX_TUTOR_QUESTION_LENGTH),
+    output: z.string().max(MAX_TUTOR_OUTPUT_LENGTH).optional(),
+  })
+  .strict()
 
 /** Why a message was refused. Sent back on `action:rejected`. */
 export type SocketRejection =

@@ -4,6 +4,7 @@ import { createApp } from './app.js'
 import { config } from './config.js'
 import { attachRealtime } from './realtime/index.js'
 import { startSessionSweeper } from './session/service.js'
+import { checkTutorModel } from './tutor/service.js'
 
 const httpServer = createServer(createApp())
 
@@ -23,6 +24,11 @@ attachRealtime(httpServer)
 // control — a server with a broken sweeper serves no expired sessions, it just
 // grows.
 startSessionSweeper()
+
+// Says at boot whether the tutor will work, rather than at the first question.
+// Never blocks: execution does not depend on the model, and each ask re-checks
+// the pinned digest anyway.
+void checkTutorModel()
 
 httpServer.listen(config.PORT, () => {
   console.log(`opcode-server listening on http://localhost:${config.PORT}`)

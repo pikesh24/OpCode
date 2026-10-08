@@ -1,5 +1,6 @@
 import type { LanguageId } from '../execution/languages.js'
 import type { JobUpdate } from '../execution/schema.js'
+import type { TutorUpdate } from '../tutor/types.js'
 import type { DocAction } from './notebook.js'
 
 /**
@@ -99,6 +100,17 @@ export type SessionEvent =
       /** Whose job. The only thing the fan-out is allowed to key on. */
       participantId: string
       update: JobUpdate
+    }
+  /**
+   * One tutor ask moved. FOR ONE PARTICIPANT, ALWAYS — the `job/update` rule,
+   * for the same reason and more so: a student's question to the tutor is
+   * theirs, and in Phase 4 not even the teacher reads it.
+   */
+  | {
+      type: 'tutor/update'
+      sessionId: string
+      participantId: string
+      update: TutorUpdate
     }
 
 type Subscriber = (event: SessionEvent) => void

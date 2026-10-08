@@ -1,8 +1,9 @@
-import { memo, useCallback } from 'react'
+import { memo, useCallback, useState } from 'react'
 import {
   ArrowDownIcon,
   ArrowUpIcon,
   GitBranchIcon,
+  GraduationCapIcon,
   Loader2Icon,
   PlayIcon,
   PlusIcon,
@@ -18,9 +19,11 @@ import {
 } from '@/components/ui/tooltip'
 import { CellOutput } from '@/components/CellOutput'
 import { CodeEditor } from '@/components/CodeEditor'
+import { TutorPanel } from '@/components/TutorPanel'
 import { LANGUAGES } from '@/lib/languages'
 import { cn } from '@/lib/utils'
 import type { NotebookActions } from '@/state/useNotebook'
+import type { TutorActions, TutorCellState, TutorPending } from '@/state/useTutor'
 import { isForked, type Cell, type LanguageId } from '@/types'
 
 interface NotebookCellProps {
@@ -30,6 +33,11 @@ interface NotebookCellProps {
   language: LanguageId
   /** Referentially stable, which is what lets the `memo` below actually bite. */
   actions: NotebookActions
+  /** This cell's tutor conversation, if any. Changes only when THIS cell's does. */
+  tutor: TutorCellState | undefined
+  tutorPending: TutorPending | null
+  /** Referentially stable, like `actions`. */
+  tutorActions: TutorActions
 }
 
 function IconAction({
@@ -69,7 +77,11 @@ export const NotebookCell = memo(function NotebookCell({
   total,
   language,
   actions,
+  tutor,
+  tutorPending,
+  tutorActions,
 }: NotebookCellProps) {
+  const [tutorOpen, setTutorOpen] = useState(false)
   const forked = isForked(cell)
   const meta = LANGUAGES[language]
   // Both states disable Run for the same reason — this cell already has a job
@@ -152,6 +164,12 @@ export const NotebookCell = memo(function NotebookCell({
             <ArrowDownIcon />
           </IconAction>
           <IconAction
+            label={tutorOpen ? 'Hide the tutor' : 'Ask the tutor about this cell'}
+            onClick={() => setTutorOpen((open) => !open)}
+          >
+            <GraduationCapIcon />
+          </IconAction>
+          <IconAction
             label="Insert cell below"
             onClick={() => actions.addCell(cell.id)}
           >
@@ -207,9 +225,27 @@ export const NotebookCell = memo(function NotebookCell({
       />
 
       <CellOutput cell={cell} />
+
+      {tutorOpen && (
+        <TutorPanel
+          cellId={cell.id}
+          state={tutor}
+          pending={tutorPending}
+          actions={tutorActions}
+          lastOutput={lastOutputOf(cell)}
+          onClose={() => setTutorOpen(false)}
+        />
+      )}
     </article>
   )
 })
+
+/** Everything the last run printed, as one string, or null if it never ran. */
+function lastOutputOf(cell: Cell): string | null {
+  const result = cell.result
+  if (!result) return null
+  return [result.compileOutput, result.stdout, result.stderr].filter(Boolean).join('\n')
+}
 
 /**
  * The offer to put back text a resync overwrote.

@@ -20,6 +20,16 @@ export default defineConfig({
     fileParallelism: false,
     maxWorkers: 1,
     /**
+     * The tutor's model server, pointed at the fake in `helpers/fakeOllama.ts`
+     * for EVERY file — so no test can reach the real Ollama by accident, and a
+     * suite run never loads a 4 GB model or depends on one being installed. It
+     * wins over `server/.env` because dotenv never overrides a variable that
+     * is already set.
+     */
+    env: {
+      OLLAMA_URL: 'http://127.0.0.1:11435',
+    },
+    /**
      * The preflight banner runs here rather than inside a test file because
      * Vitest swallows console output written during collection — which left a
      * skipped run reporting "11 skipped" and no reason why. globalSetup runs in

@@ -12,6 +12,7 @@ import { useCanonical } from '@/state/useCanonical'
 import { useNotebook } from '@/state/useNotebook'
 import { useRealtime } from '@/state/useRealtime'
 import { useRoster } from '@/state/useRoster'
+import { useTutor } from '@/state/useTutor'
 import type { ActiveSession, SessionActions } from '@/state/useSession'
 import { useSession } from '@/state/useSession'
 
@@ -102,6 +103,7 @@ function Notebook({
   const isTeacher = session.role === 'teacher'
   const roster = useRoster(client, isTeacher)
   const canonical = useCanonical(client, session.language)
+  const tutor = useTutor(client)
 
   const { cells, language } = notebook
   const meta = LANGUAGES[language]
@@ -195,6 +197,9 @@ function Notebook({
                 total={cells.length}
                 language={language}
                 actions={actions}
+                tutor={tutor.byCell[cell.id]}
+                tutorPending={tutor.pending}
+                tutorActions={tutor.actions}
               />
             ))}
           </div>

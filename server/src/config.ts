@@ -19,10 +19,50 @@ dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)) })
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 
+/**
+ * True when a URL names this machine and nothing else.
+ *
+ * Exported so the rule can be tested without booting a process that would
+ * `exit(1)` on failure. See `OLLAMA_URL` for why it exists.
+ */
+export function isLoopbackUrl(value: string): boolean {
+  let host: string
+  try {
+    host = new URL(value).hostname
+  } catch {
+    return false
+  }
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]'
+}
+
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
   PISTON_URL: z.url().default('http://localhost:2000'),
   CLIENT_ORIGIN: z.url().default('http://localhost:5173'),
+
+  /**
+   * The local model server the AI tutor talks to. MUST BE LOOPBACK.
+   *
+   * Ollama's API has no authentication. Anything that can reach this port can
+   * generate text with none of the tutor's controls in the way, pull models
+   * until the disk fills, delete them, or replace the model behind the tag the
+   * tutor uses (T7). With no API key in this design, the only credential is
+   * being able to connect — so the defence is that only this machine can, and
+   * the tutor runs on the same host as this server for exactly that reason.
+   *
+   * Validated rather than documented, because the failure is silent: a
+   * `0.0.0.0` binding and a LAN address here would work perfectly and expose
+   * the model to every laptop in the room. A non-loopback value refuses to
+   * boot. This checks OUR side of the connection only; Ollama's own binding
+   * (`OLLAMA_HOST`) and `OLLAMA_NO_CLOUD=1` live on the Ollama process and are
+   * set by `scripts/start-ollama.ps1`, not readable from here.
+   */
+  OLLAMA_URL: z
+    .url()
+    .default('http://127.0.0.1:11434')
+    .refine(isLoopbackUrl, {
+      message: 'OLLAMA_URL must be a loopback address (127.0.0.1, localhost or [::1]).',
+    }),
 
   /**
    * How many proxy hops to trust in front of this server, as Express's
@@ -135,4 +175,5 @@ if (!parsed.success) {
 export const config = {
   ...parsed.data,
   PISTON_URL: parsed.data.PISTON_URL.replace(/\/+$/, ''),
+  OLLAMA_URL: parsed.data.OLLAMA_URL.replace(/\/+$/, ''),
 } as const

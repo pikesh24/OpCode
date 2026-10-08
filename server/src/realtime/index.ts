@@ -5,6 +5,7 @@ import { Server, type Socket } from 'socket.io'
 import { config } from '../config.js'
 import { cancelJob, dropSessionJobs, submitJob } from '../execution/jobs.js'
 import { subscribeToSessions, type SessionEvent } from '../session/events.js'
+import { askTutor, cancelAsk, dropSessionTutor } from '../tutor/service.js'
 import {
   applyAction,
   rosterSnapshot,
@@ -16,6 +17,7 @@ import {
   emptyMessageSchema,
   runCancelSchema,
   runSubmitSchema,
+  tutorAskSchema,
   type SocketRejection,
 } from './events.js'
 import {
@@ -193,6 +195,17 @@ function broadcast(io: Server, event: SessionEvent): void {
       return
     }
 
+    case 'tutor/update': {
+      /**
+       * The tutor's one destination, and the same one: this participant's own
+       * room. No second branch, so no shape exists that could carry a
+       * student's question or the tutor's reply to anyone else — not another
+       * student, and in Phase 4 not the teacher (P19).
+       */
+      io.to(participantRoom(event.participantId)).emit('tutor:update', event.update)
+      return
+    }
+
     case 'session/ended': {
       io.to(sessionRoom(event.sessionId)).emit('session:ended', {})
       /**
@@ -210,6 +223,10 @@ function broadcast(io: Server, event: SessionEvent): void {
        * learns its runs were abandoned rather than inferring it from silence.
        */
       dropSessionJobs(event.sessionId)
+      // The tutor's asks and its per-cell disclosure ledgers go with it, for
+      // the same reason and in the same position: refusals emitted while the
+      // sockets are still attached.
+      dropSessionTutor(event.sessionId)
       /**
        * And then actually close them.
        *
@@ -282,6 +299,14 @@ function registerConnection(io: Server, socket: Socket): void {
 
   socket.on('run:cancel', (payload: unknown) => {
     handleRunCancel(socket, payload)
+  })
+
+  socket.on('tutor:ask', (payload: unknown) => {
+    void handleTutorAsk(socket, payload)
+  })
+
+  socket.on('tutor:cancel', (payload: unknown) => {
+    handleTutorCancel(socket, payload)
   })
 
   socket.on('disconnect', () => {
@@ -482,6 +507,62 @@ function handleRunCancel(socket: Socket, payload: unknown): void {
 
   const { sessionId, participantId } = identityOf(socket)
   cancelJob(sessionId, participantId, parsed.data.cellId)
+}
+
+/**
+ * Asks the tutor. THE ONLY DOOR — there is deliberately no HTTP route, so the
+ * "limit on both transports" problem is answered by there being one.
+ *
+ * Parse strictly, take identity from the handshake, call the chokepoint. Every
+ * limit (attempts, generations, admission) is inside `askTutor`, not here, so
+ * that a second door could never be a second counter.
+ *
+ * A refusal travels as a `tutor:update` with `status: 'failed'` to THIS socket
+ * — never as `action:rejected`. That keeps tutor refusals entirely out of the
+ * document rejection handler, whose job is deciding when to resync. A tutor
+ * refusal says nothing about the document, and routing it there is exactly
+ * how Q13's refused run came to provoke a resync.
+ */
+async function handleTutorAsk(socket: Socket, payload: unknown): Promise<void> {
+  const parsed = tutorAskSchema.safeParse(payload)
+  if (!parsed.success) {
+    const askId =
+      typeof (payload as { askId?: unknown } | null)?.askId === 'string'
+        ? String((payload as { askId: string }).askId).slice(0, 64)
+        : null
+    socket.emit('tutor:update', { askId, cellId: null, status: 'failed', reason: 'INVALID_MESSAGE' })
+    return
+  }
+
+  const { sessionId, participantId } = identityOf(socket)
+  const { askId, cellId, question, output } = parsed.data
+
+  touch(sessionId)
+
+  try {
+    const result = await askTutor(sessionId, participantId, {
+      askId,
+      cellId,
+      question,
+      output: output ?? null,
+    })
+    if (!result.ok) {
+      socket.emit('tutor:update', { askId, cellId, status: 'failed', reason: result.reason })
+    }
+  } catch (err) {
+    console.error('[realtime] tutor ask failed:', err)
+    socket.emit('tutor:update', { askId, cellId, status: 'failed', reason: 'SESSION_GONE' })
+  }
+}
+
+/** Stops the caller's ask. Takes nothing: a participant has at most one. */
+function handleTutorCancel(socket: Socket, payload: unknown): void {
+  if (!emptyMessageSchema.safeParse(payload).success) {
+    reject(socket, null, 'INVALID_MESSAGE')
+    return
+  }
+  const { sessionId, participantId } = identityOf(socket)
+  cancelAsk(sessionId, participantId)
 }
 
 async function handleRosterResync(
