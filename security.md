@@ -262,6 +262,11 @@ Phase 3 added two things. The execute route's `language` field is now validated 
 
 The status stays 🔧 rather than ✅ because the part of this threat concerning actual credentials is untestable until there are any: the model backend arrives in Phase 4.
 
+**Phase 4 removed the credential and replaced it with a network position.** The tutor runs on a local model served by Ollama on the same machine as the server. There is no API key, so there is no key to leak — but Ollama's API has no authentication at all, and anything that can reach its port can generate text with none of the tutor's controls in the way, pull models until the disk fills, delete them, or replace the model behind the tag the tutor uses. The credential is now *being able to connect*, and the defence is that only this host can: Ollama bound to `127.0.0.1` (observed at step 0 as `127.0.0.1:11434`, never `0.0.0.0`), the sandbox with no network route to it (attacks 4 and 5, to be re-run aimed at this port), and the browser never told its address. That is why the tutor runs on the same machine as the server — a second machine would need a non-loopback binding, and loopback binding is the whole of this defence.
+
+**Local inference was chosen so that student code never leaves the machine, and the installed Ollama can send it off the machine anyway.** Step 0 found the server running with `OLLAMA_NO_CLOUD:false` and `OLLAMA_REMOTES:[ollama.com]`. In that configuration a model tag ending in `-cloud` is not a local model: the request, including the student's code and question, is forwarded to ollama.com. Nothing in the tutor would look different — same API, same response shape — so the failure would be silent, and it is reachable by a configuration change as ordinary as editing the model name. That is precisely the exposure the local-inference decision was made to avoid, arriving through the local inference server itself. The mitigation is three independent layers: `OLLAMA_NO_CLOUD=1` on the server process; the model pinned by **digest** rather than by tag, and checked at startup, so a tag that resolves to anything other than the measured local `gemma3:4b` refuses to start the tutor; and the model name living in server configuration, never in a request. Attack **P4b** verifies it: with the tutor configured for a `-cloud` tag, the tutor must refuse to start, and with `OLLAMA_NO_CLOUD=1` a direct request for a `-cloud` model must be refused by Ollama.
+
+
 ### T8 — Cross-student data access
 **Attack, as stated in Phase 2.** Request another student's workspace by guessing an identifier.
 
@@ -599,6 +604,35 @@ Two Phase 2 bugs are worth recording here even though neither is a threat mitiga
      The input it needs is a service-time estimate, and that is where the care goes. The conservative source is `limitsFor(language)` — already per-language, already the worst case — but sizing from the worst case would refuse honest students during ordinary bursts, which is T9's *other* lesson. A rolling average of observed durations is adaptive and correct in the common case, at the cost of a limit whose behaviour depends on recent history and is therefore harder to reason about after the fact.
 
   Cheap languages are unaffected: the same 59-student burst in Python drains in about 5 seconds, so this is a compiled-language ceiling rather than a general one. **What must not happen is leaving it undiscovered**, which was the position before Q3 was run.
+
+- **The AI tutor is not usable at class scale, and Phase 4 does not claim it is.** *(Phase 4 — recorded before the build, as a position rather than a finding.)* The tutor runs on a local model under CPU-only inference, on the same machine as the server, because loopback binding is the whole of T7's defence once there is no API key. That choice makes the model the scarcest resource in the system, and it obeys the same formula as the execution queue:
+
+  ```
+  asks served per minute  ≈  tutor slots × 60 s ÷ reply time
+                          ≈  1 × 60 s ÷ 17–31 s
+                          ≈  2–3.5, for the whole server — not per session, not per student
+  ```
+
+  The reply time is measured (build step 0, `gemma3:4b`, CPU only, Piston running, on this host), and how it was measured matters as much as the figure:
+
+  | Conditions | Median reply | Notes |
+  |---|---|---|
+  | First run: Ollama's default 4 threads, ~900-char student cell | **30.7 s** | ~65% of it reading the prompt, not writing the reply |
+  | First run: same, ~3,800-char cell (the originally proposed 4,000-char cap) | **74.4 s** | Longer than the 60 s wait ceiling on its own. This is why the code cap was cut to 1,500 characters |
+  | Later: 4 threads, ~900-char cell | 17.2 s | **Same configuration as the 30.7 s row.** The host's state alone moved it by ~1.8× |
+  | Confirmed constants: 1,500-char cap, 8 threads, interleaved with 4 threads over three rounds | **17.2 s** (8 threads) · 21 s (4 threads) | Worst case at the 200-token reply cap ≈ 27 s |
+
+  Two things follow. First, **reading the student's code costs more than writing the reply** — so the code cap, not the reply cap, is the constant that sets service time. Second, **one host measured the same configuration at 17 s and at 31 s**, so a single benchmark is not a capacity figure. The 2–3.5 range is the honest statement, and P24 re-measures it on whatever host runs a real class.
+
+  Thread count is not a tuning knob that degrades gracefully. On this CPU (4 performance cores, 10 efficiency cores) 8 threads was fastest, 12 made reply generation about 45% slower than 8, and **14 did not complete a single reply in ten minutes**. A setting that can turn the tutor from slow into silent belongs in code with the other per-request options, not in an environment variable — the same reasoning that moved the sandbox limits out of the container under **Two-layer limit enforcement**.
+
+  **At thirty students asking in the same minute, most asks are refused at submit.** That refusal is the designed behaviour, not a failure of it: admission control turns away an ask the queue can already predict it will not serve inside its wait ceiling, and says so with the queue position, rather than holding a student on a spinner for sixty seconds and then dropping them — the lesson of the compiled-language entry above, applied from the start instead of after a measurement.
+
+  **No constant fixes this.** Raising the wait ceiling admits more asks without serving any more of them per minute. Adding slots on a CPU divides the same cores and memory bandwidth between concurrent replies and multiplies context memory per slot; whether batching buys any aggregate throughput at all is measured at build step 0, and it cannot buy the order of magnitude a class-wide burst asks for. Shorter replies and a smaller context window shave reply time at the margin. What changes the number is hardware — a GPU — or a hosted model, which this project has declined: no paid APIs, and student code does not leave the machine.
+
+  So the claim Phase 4 makes is narrow and deliberate. **The tutor is demonstrably correct** — the withholding check, the budgets, the fan-out scoping, refusal without retry — **and is not demonstrably usable at class scale.** This is the same position the aggregate-concurrency work took under T2: write the ceiling down before it is discovered. Attack P24 (thirty scripted students asking at once) measures it; it is not expected to reach a class-scale bar, and not reaching one is not a Phase 4 failure.
+
+  The position never rested on the exact figure. Before step 0 it was written against an estimate of ~25 s. The measurement landed on both sides of that, and the conclusion did not move: even the fastest measured reply serves three and a half asks a minute against a class of thirty.
 
 - **The execute rate limit is two counters, not one.** *(Phase 3.)* Both transports enforce the same number from the same constant — `queue-limits.test.ts` drives both and one test is named for this limitation rather than for a guarantee — but `express-rate-limit` keeps its own store and `realtime/limits.ts` keeps its own `Map`. A client that deliberately alternates transports gets twenty runs a minute on **each**, forty in total. The action budget has had the same property since Phase 3 (240 + 240). It matters less than it looks for the reason given two entries below — the per-participant tier is fairness, not abuse resistance — and because the control that actually bounds host resource use is `MAX_CONCURRENT_JOBS`, which *is* single-point. Making it one bucket means moving the execute budget out of Express middleware and into the chokepoint both transports already call; deferred because it reaches back into the session layer's limiter surface, not because it is hard.
 
